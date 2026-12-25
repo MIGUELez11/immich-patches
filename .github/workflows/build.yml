@@ -105,11 +105,16 @@ jobs:
         working-directory: src
         run: mise //mobile:codegen
 
+      - name: Analyze the Dart code
+        working-directory: src/mobile
+        run: mise exec -- dart analyze --fatal-warnings lib test/medium
+
       - name: Test the patched parts
         working-directory: src/mobile
         run: >-
           mise exec -- flutter test
           test/medium/repositories/local_album_burst_test.dart
+          test/medium/repositories/backup_album_burst_test.dart
           test/medium/repositories/local_album_repository_test.dart
           test/medium/repositories/local_asset_repository_test.dart
           test/medium/repositories/backup_repository_test.dart

@@ -1,0 +1,373 @@
+Hide burst albums in the backup album selection
+
+With auto-select-burst-albums.patch, every burst adds a numbered album to the
+selector and to the summary on the backup page. This hides them and adds a
+switch to show them. Bursts now follow Camera at once: they are deselected when
+Camera is. Excluded bursts, and bursts selected without Camera, stay visible.
+
+Needs:   custom/auto-select-burst-albums.patch
+Remove:  together with that patch.
+
+diff --git a/mobile/lib/domain/models/album/burst_album.dart b/mobile/lib/domain/models/album/burst_album.dart
+new file mode 100644
+index 000000000..83eb85679
+--- /dev/null
++++ b/mobile/lib/domain/models/album/burst_album.dart
+@@ -0,0 +1,30 @@
++import 'package:immich_mobile/domain/models/album/local_album.model.dart';
++
++const kCameraAlbumName = 'Camera';
++
++final _burstAlbumName = RegExp(r'^[0-9]{13}$');
++
++/// OPPO and OnePlus cameras save each burst in its own folder, named with an epoch in milliseconds
++extension BurstAlbum on LocalAlbum {
++  bool get isBurst => _burstAlbumName.hasMatch(name);
++}
++
++extension BurstAlbums on Iterable<LocalAlbum> {
++  /// Leaves out the burst albums that simply follow the Camera album.
++  ///
++  /// Two kinds stay visible because the user would not expect them: excluded bursts, and bursts that
++  /// are selected while Camera is not.
++  List<LocalAlbum> withoutAutomaticBursts() {
++    final cameraSelected = any(
++      (album) => album.name == kCameraAlbumName && album.backupSelection == BackupSelection.selected,
++    );
++    return where(
++      (album) => switch (album.backupSelection) {
++        _ when !album.isBurst => true,
++        BackupSelection.selected => !cameraSelected,
++        BackupSelection.none => false,
++        BackupSelection.excluded => true,
++      },
++    ).toList();
++  }
++}
+diff --git a/mobile/lib/domain/services/local_album.service.dart b/mobile/lib/domain/services/local_album.service.dart
+index b89d03299..a444d29e6 100644
+--- a/mobile/lib/domain/services/local_album.service.dart
++++ b/mobile/lib/domain/services/local_album.service.dart
+@@ -23,6 +23,11 @@ class LocalAlbumService {
+     return _repository.upsert(album);
+   }
+ 
++  /// Makes the burst albums follow the Camera album
++  Future<void> setBurstSelection({required bool selected}) async {
++    await (selected ? _repository.selectBurstAlbums() : _repository.deselectBurstAlbums());
++  }
++
+   Future<int> getCount() {
+     return _repository.getCount();
+   }
+diff --git a/mobile/lib/infrastructure/repositories/local_album.repository.dart b/mobile/lib/infrastructure/repositories/local_album.repository.dart
+index 7a16dba35..dcd5d746a 100644
+--- a/mobile/lib/infrastructure/repositories/local_album.repository.dart
++++ b/mobile/lib/infrastructure/repositories/local_album.repository.dart
+@@ -221,6 +221,20 @@ class LocalAlbumRepository extends DatabaseAccessor<Drift> with $LocalAlbumRepos
+     );
+   }
+ 
++  /// The opposite of [selectBurstAlbums], for when Camera is no longer selected
++  Future<int> deselectBurstAlbums() {
++    return _db.customUpdate(
++      'UPDATE local_album_entity SET backup_selection = ?1 WHERE backup_selection = ?2 AND name GLOB ?3',
++      variables: [
++        Variable.withInt(BackupSelection.none.index),
++        Variable.withInt(BackupSelection.selected.index),
++        Variable.withString('[0-9]' * 13),
++      ],
++      updates: {_db.localAlbumEntity},
++      updateKind: UpdateKind.update,
++    );
++  }
++
+   Future<List<LocalAsset>> getAssets(String albumId) {
+     final query =
+         _db.localAlbumAssetEntity.select().join([
+diff --git a/mobile/lib/pages/backup/backup.page.dart b/mobile/lib/pages/backup/backup.page.dart
+index afc98e8b2..8932426ef 100644
+--- a/mobile/lib/pages/backup/backup.page.dart
++++ b/mobile/lib/pages/backup/backup.page.dart
+@@ -3,6 +3,7 @@ import 'dart:async';
+ import 'package:auto_route/auto_route.dart';
+ import 'package:flutter/material.dart';
+ import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/domain/models/album/burst_album.dart';
+ import 'package:immich_mobile/domain/models/album/local_album.model.dart';
+ import 'package:immich_mobile/domain/models/store.model.dart';
+ import 'package:immich_mobile/entities/store.entity.dart';
+@@ -316,7 +317,7 @@ class _BackupAlbumSelectionCard extends ConsumerWidget {
+ 
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+-    final backupAlbums = ref.watch(backupAlbumProvider);
++    final backupAlbums = ref.watch(backupAlbumProvider).withoutAutomaticBursts();
+ 
+     Widget buildSelectedAlbumName() {
+       String text = context.t.backup_controller_page_backup_selected;
+diff --git a/mobile/lib/pages/backup/backup_album_selection.page.dart b/mobile/lib/pages/backup/backup_album_selection.page.dart
+index 7cbc684d5..f2b00d964 100644
+--- a/mobile/lib/pages/backup/backup_album_selection.page.dart
++++ b/mobile/lib/pages/backup/backup_album_selection.page.dart
+@@ -3,6 +3,7 @@ import 'dart:async';
+ import 'package:auto_route/auto_route.dart';
+ import 'package:flutter/material.dart';
+ import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/domain/models/album/burst_album.dart';
+ import 'package:immich_mobile/domain/models/album/local_album.model.dart';
+ import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
+ import 'package:immich_mobile/extensions/build_context_extensions.dart';
+@@ -15,6 +16,7 @@ import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
+ import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
+ import 'package:immich_mobile/providers/user.provider.dart';
+ import 'package:immich_mobile/widgets/backup/album_info_list_tile.dart';
++import 'package:immich_mobile/widgets/backup/show_bursts_tile.dart';
+ import 'package:immich_mobile/widgets/common/search_field.dart';
+ import 'package:logging/logging.dart';
+ 
+@@ -34,6 +36,7 @@ class BackupAlbumSelectionPage extends ConsumerStatefulWidget {
+ class _BackupAlbumSelectionPageState extends ConsumerState<BackupAlbumSelectionPage> {
+   String _searchQuery = '';
+   bool _isSearchMode = false;
++  bool _showBursts = false;
+   int _initialTotalAssetCount = 0;
+   late ValueNotifier<bool> _enableSyncUploadAlbum;
+   late TextEditingController _searchController;
+@@ -83,7 +86,9 @@ class _BackupAlbumSelectionPageState extends ConsumerState<BackupAlbumSelectionP
+   @override
+   Widget build(BuildContext context) {
+     final isLoading = ref.watch(backupAlbumCountProvider).isLoading;
+-    final albums = ref.watch(backupAlbumProvider);
++    final allAlbums = ref.watch(backupAlbumProvider);
++    final burstCount = allAlbums.where((album) => album.isBurst).length;
++    final albums = _showBursts ? allAlbums : allAlbums.withoutAutomaticBursts();
+     final albumCount = albums.length;
+     // Filter albums based on search query
+     final filteredAlbums = albums.where((album) {
+@@ -259,6 +264,13 @@ class _BackupAlbumSelectionPageState extends ConsumerState<BackupAlbumSelectionP
+                         ),
+                       ),
+ 
++                      if (burstCount > 0)
++                        ShowBurstsTile(
++                          count: burstCount,
++                          value: _showBursts,
++                          onChanged: (value) => setState(() => _showBursts = value),
++                        ),
++
+                       _SelectAllButton(filteredAlbums: filteredAlbums, selectedBackupAlbums: selectedBackupAlbums),
+                     ],
+                   ),
+diff --git a/mobile/lib/providers/backup/backup_album.provider.dart b/mobile/lib/providers/backup/backup_album.provider.dart
+index 17d275ff5..15ad96132 100644
+--- a/mobile/lib/providers/backup/backup_album.provider.dart
++++ b/mobile/lib/providers/backup/backup_album.provider.dart
+@@ -1,6 +1,7 @@
+ import 'dart:async';
+ 
+ import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/domain/models/album/burst_album.dart';
+ import 'package:immich_mobile/domain/models/album/local_album.model.dart';
+ import 'package:immich_mobile/domain/services/local_album.service.dart';
+ import 'package:immich_mobile/infrastructure/repositories/local_album.repository.dart';
+@@ -26,6 +27,7 @@ class BackupAlbumNotifier extends StateNotifier<List<LocalAlbum>> {
+     await _localAlbumService.update(selectedAlbum);
+ 
+     state = state.map((currentAlbum) => currentAlbum.id == selectedAlbum.id ? selectedAlbum : currentAlbum).toList();
++    await _updateBursts(selectedAlbum);
+   }
+ 
+   Future<void> deselectAlbum(LocalAlbum album) async {
+@@ -35,6 +37,7 @@ class BackupAlbumNotifier extends StateNotifier<List<LocalAlbum>> {
+     state = state
+         .map((currentAlbum) => currentAlbum.id == deselectedAlbum.id ? deselectedAlbum : currentAlbum)
+         .toList();
++    await _updateBursts(deselectedAlbum);
+   }
+ 
+   Future<void> excludeAlbum(LocalAlbum album) async {
+@@ -42,5 +45,22 @@ class BackupAlbumNotifier extends StateNotifier<List<LocalAlbum>> {
+     await _localAlbumService.update(excludedAlbum);
+ 
+     state = state.map((currentAlbum) => currentAlbum.id == excludedAlbum.id ? excludedAlbum : currentAlbum).toList();
++    await _updateBursts(excludedAlbum);
++  }
++
++  /// Burst albums are hidden by default, so they must not stay selected after Camera is deselected
++  Future<void> _updateBursts(LocalAlbum changed) async {
++    if (changed.name != kCameraAlbumName) {
++      return;
++    }
++    final selected = changed.backupSelection == BackupSelection.selected;
++    await _localAlbumService.setBurstSelection(selected: selected);
++
++    final (from, to) = selected
++        ? (BackupSelection.none, BackupSelection.selected)
++        : (BackupSelection.selected, BackupSelection.none);
++    state = state
++        .map((album) => album.isBurst && album.backupSelection == from ? album.copyWith(backupSelection: to) : album)
++        .toList();
+   }
+ }
+diff --git a/mobile/lib/widgets/backup/show_bursts_tile.dart b/mobile/lib/widgets/backup/show_bursts_tile.dart
+new file mode 100644
+index 000000000..f604ca7bd
+--- /dev/null
++++ b/mobile/lib/widgets/backup/show_bursts_tile.dart
+@@ -0,0 +1,30 @@
++import 'package:flutter/material.dart';
++import 'package:immich_mobile/extensions/build_context_extensions.dart';
++
++/// Switch that reveals the burst albums in the backup album selection.
++///
++/// The texts are here and not in i18n/ so that the patch does not touch the shared translation files.
++class ShowBurstsTile extends StatelessWidget {
++  final int count;
++  final bool value;
++  final ValueChanged<bool> onChanged;
++
++  const ShowBurstsTile({super.key, required this.count, required this.value, required this.onChanged});
++
++  @override
++  Widget build(BuildContext context) {
++    final spanish = Localizations.localeOf(context).languageCode == 'es';
++    return SwitchListTile(
++      value: value,
++      onChanged: onChanged,
++      title: Text(
++        spanish ? 'Mostrar ráfagas ($count)' : 'Show bursts ($count)',
++        style: context.textTheme.titleSmall,
++      ),
++      subtitle: Text(
++        spanish ? 'Se copian junto con el álbum Camera' : 'Backed up together with the Camera album',
++        style: context.textTheme.labelLarge,
++      ),
++    );
++  }
++}
+diff --git a/mobile/test/medium/repositories/backup_album_burst_test.dart b/mobile/test/medium/repositories/backup_album_burst_test.dart
+new file mode 100644
+index 000000000..e4b07126e
+--- /dev/null
++++ b/mobile/test/medium/repositories/backup_album_burst_test.dart
+@@ -0,0 +1,119 @@
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:immich_mobile/domain/models/album/burst_album.dart';
++import 'package:immich_mobile/domain/models/album/local_album.model.dart';
++import 'package:immich_mobile/domain/services/local_album.service.dart';
++import 'package:immich_mobile/infrastructure/repositories/local_album.repository.dart';
++import 'package:immich_mobile/providers/backup/backup_album.provider.dart';
++import 'package:immich_mobile/widgets/backup/show_bursts_tile.dart';
++
++import '../repository_context.dart';
++
++LocalAlbum _album(String name, BackupSelection selection) =>
++    LocalAlbum(id: name, name: name, updatedAt: DateTime(2026), backupSelection: selection);
++
++void main() {
++  const burst = '1788283274058';
++  const otherBurst = '1788073322665';
++
++  group('withoutAutomaticBursts', () {
++    List<String> visible(List<LocalAlbum> albums) => albums.withoutAutomaticBursts().map((a) => a.name).toList();
++
++    test('hides bursts that follow Camera and keeps every other album', () {
++      expect(
++        visible([
++          _album('Camera', BackupSelection.selected),
++          _album(burst, BackupSelection.selected),
++          _album(otherBurst, BackupSelection.none),
++          _album('Screenshots', BackupSelection.none),
++          _album('2026', BackupSelection.selected),
++        ]),
++        ['Camera', 'Screenshots', '2026'],
++      );
++    });
++
++    test('keeps an excluded burst visible', () {
++      expect(visible([_album('Camera', BackupSelection.selected), _album(burst, BackupSelection.excluded)]), [
++        'Camera',
++        burst,
++      ]);
++    });
++
++    test('keeps a burst visible when it is selected and Camera is not', () {
++      expect(visible([_album('Camera', BackupSelection.none), _album(burst, BackupSelection.selected)]), [
++        'Camera',
++        burst,
++      ]);
++    });
++  });
++
++  group('bursts follow Camera', () {
++    late MediumRepositoryContext ctx;
++    late BackupAlbumNotifier sut;
++
++    setUp(() async {
++      ctx = MediumRepositoryContext();
++      await ctx.newLocalAlbum(id: 'camera', name: 'Camera');
++      await ctx.newLocalAlbum(id: 'burst', name: burst);
++      await ctx.newLocalAlbum(id: 'excluded', name: otherBurst, backupSelection: BackupSelection.excluded);
++      await ctx.newLocalAlbum(id: 'other', name: 'Screenshots', backupSelection: BackupSelection.selected);
++      sut = BackupAlbumNotifier(LocalAlbumService(LocalAlbumRepository(ctx.db)));
++      await sut.getAll();
++    });
++
++    tearDown(() async {
++      sut.dispose();
++      await ctx.dispose();
++    });
++
++    // The state on screen and the database must agree
++    Future<Map<String, BackupSelection>> selections() async {
++      // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
++      final onScreen = {for (final album in sut.state) album.id: album.backupSelection};
++      final rows = await ctx.db.managers.localAlbumEntity.get();
++      expect(onScreen, {for (final row in rows) row.id: row.backupSelection});
++      return onScreen;
++    }
++
++    LocalAlbum camera() => LocalAlbum(id: 'camera', name: 'Camera', updatedAt: DateTime(2026));
++
++    test('selecting Camera selects them, except excluded ones', () async {
++      await sut.selectAlbum(camera());
++      expect(await selections(), {
++        'camera': BackupSelection.selected,
++        'burst': BackupSelection.selected,
++        'excluded': BackupSelection.excluded,
++        'other': BackupSelection.selected,
++      });
++    });
++
++    for (final (name, change, result) in [
++      ('deselecting', (LocalAlbum album) => sut.deselectAlbum(album), BackupSelection.none),
++      ('excluding', (LocalAlbum album) => sut.excludeAlbum(album), BackupSelection.excluded),
++    ]) {
++      test('$name Camera deselects them and leaves the rest', () async {
++        await sut.selectAlbum(camera());
++        await change(camera());
++        expect(await selections(), {
++          'camera': result,
++          'burst': BackupSelection.none,
++          'excluded': BackupSelection.excluded,
++          'other': BackupSelection.selected,
++        });
++      });
++    }
++  });
++
++  testWidgets('the switch shows the count and reports a tap', (tester) async {
++    bool? changed;
++    await tester.pumpWidget(
++      MaterialApp(
++        home: Scaffold(body: ShowBurstsTile(count: 228, value: false, onChanged: (value) => changed = value)),
++      ),
++    );
++
++    expect(find.text('Show bursts (228)'), findsOneWidget);
++    await tester.tap(find.byType(Switch));
++    expect(changed, isTrue);
++  });
++}

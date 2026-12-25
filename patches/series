@@ -6,3 +6,4 @@ upstream/rehash-in-place-edits.patch
 # Ours
 custom/app-id-and-name.patch
 custom/auto-select-burst-albums.patch
+custom/hide-burst-albums.patch

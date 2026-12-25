@@ -17,6 +17,7 @@ where it comes from and when to remove it.
 | `upstream/rehash-in-place-edits` | Uploads the final photo when the camera rewrites it after saving. By the authors of Immich #30608 and #32932, adapted by [alangrainger](https://github.com/alangrainger/immich-apk-rehash-fix) |
 | `custom/app-id-and-name` | Installs next to the official app as "Immich Patched" |
 | `custom/auto-select-burst-albums` | Backs up new OPPO and OnePlus bursts while Camera is selected |
+| `custom/hide-burst-albums` | Hides those burst albums in the backup album selection, with a switch to show them |
 
 - `patches/upstream/`: changes written upstream that are not in a release yet.
 - `patches/custom/`: our own changes.
