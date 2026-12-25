@@ -1,0 +1,150 @@
+Back up new camera bursts without selecting each album
+
+OPPO and OnePlus save each burst in its own folder, and Android reports every
+folder as an album. Immich only backs up albums that are selected one by one.
+This selects albums named with a 13-digit timestamp while Camera is selected.
+To keep a burst out of the backup, exclude its album.
+
+Related: https://github.com/immich-app/immich/discussions/5148
+Remove:  when Immich can back up subfolders.
+Note:    must not change the database schema.
+
+diff --git a/mobile/lib/domain/services/local_sync.service.dart b/mobile/lib/domain/services/local_sync.service.dart
+index f527c3bdb..bd5be6aec 100644
+--- a/mobile/lib/domain/services/local_sync.service.dart
++++ b/mobile/lib/domain/services/local_sync.service.dart
+@@ -110,6 +110,7 @@ class LocalSyncService {
+ 
+         await _resolveCloudIds(newAssets);
+       }
++      await _selectBurstAlbums();
+       await _nativeSyncApi.checkpointSync();
+     } on PlatformException catch (e, s) {
+       if (e.code == _kSyncCancelledCode) {
+@@ -162,6 +163,7 @@ class LocalSyncService {
+         }
+       }
+ 
++      await _selectBurstAlbums();
+       await _nativeSyncApi.checkpointSync();
+       stopwatch.stop();
+       _log.info("Full device sync took - ${stopwatch.elapsedMilliseconds}ms");
+@@ -176,6 +178,16 @@ class LocalSyncService {
+     }
+   }
+ 
++  Future<void> _selectBurstAlbums() async {
++    if (!CurrentPlatform.isAndroid) {
++      return;
++    }
++    final count = await _localAlbumRepository.selectBurstAlbums();
++    if (count > 0) {
++      _log.info("Selected $count burst albums for backup");
++    }
++  }
++
+   Future<void> addAlbum(LocalAlbum album) async {
+     if (_isCancelled) {
+       return;
+diff --git a/mobile/lib/infrastructure/repositories/local_album.repository.dart b/mobile/lib/infrastructure/repositories/local_album.repository.dart
+index 6befe21f8..7a16dba35 100644
+--- a/mobile/lib/infrastructure/repositories/local_album.repository.dart
++++ b/mobile/lib/infrastructure/repositories/local_album.repository.dart
+@@ -197,6 +197,30 @@ class LocalAlbumRepository extends DatabaseAccessor<Drift> with $LocalAlbumRepos
+     });
+   }
+ 
++  /// Selects burst albums for backup while the Camera album is selected.
++  ///
++  /// OPPO and OnePlus cameras save each burst in its own folder, DCIM/Camera/Cshot/<epoch ms>, and
++  /// Android reports every folder as a separate album. Excluded albums are left alone.
++  Future<int> selectBurstAlbums() {
++    final digits = '[0-9]' * 13;
++    return _db.customUpdate(
++      '''
++      UPDATE local_album_entity
++      SET backup_selection = ?1
++      WHERE backup_selection = ?2
++        AND name GLOB ?3
++        AND EXISTS (SELECT 1 FROM local_album_entity WHERE name = 'Camera' AND backup_selection = ?1)
++      ''',
++      variables: [
++        Variable.withInt(BackupSelection.selected.index),
++        Variable.withInt(BackupSelection.none.index),
++        Variable.withString(digits),
++      ],
++      updates: {_db.localAlbumEntity},
++      updateKind: UpdateKind.update,
++    );
++  }
++
+   Future<List<LocalAsset>> getAssets(String albumId) {
+     final query =
+         _db.localAlbumAssetEntity.select().join([
+diff --git a/mobile/test/medium/repositories/local_album_burst_test.dart b/mobile/test/medium/repositories/local_album_burst_test.dart
+new file mode 100644
+index 000000000..78d47cde7
+--- /dev/null
++++ b/mobile/test/medium/repositories/local_album_burst_test.dart
+@@ -0,0 +1,61 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:immich_mobile/domain/models/album/local_album.model.dart';
++import 'package:immich_mobile/infrastructure/repositories/local_album.repository.dart';
++
++import '../repository_context.dart';
++
++void main() {
++  late MediumRepositoryContext ctx;
++  late LocalAlbumRepository sut;
++
++  setUp(() {
++    ctx = MediumRepositoryContext();
++    sut = LocalAlbumRepository(ctx.db);
++  });
++
++  tearDown(() => ctx.dispose());
++
++  Future<BackupSelection> selection(String id) async {
++    final row = await ctx.db.managers.localAlbumEntity.filter((row) => row.id.equals(id)).getSingle();
++    return row.backupSelection;
++  }
++
++  group('selectBurstAlbums', () {
++    test('selects a burst album when Camera is selected', () async {
++      await ctx.newLocalAlbum(id: 'camera', name: 'Camera', backupSelection: BackupSelection.selected);
++      await ctx.newLocalAlbum(id: 'burst', name: '1798012345678');
++
++      expect(await sut.selectBurstAlbums(), 1);
++      expect(await selection('burst'), BackupSelection.selected);
++      expect(await sut.selectBurstAlbums(), 0);
++    });
++
++    for (final camera in [BackupSelection.none, BackupSelection.excluded]) {
++      test('does nothing when Camera is ${camera.name}', () async {
++        await ctx.newLocalAlbum(id: 'camera', name: 'Camera', backupSelection: camera);
++        await ctx.newLocalAlbum(id: 'burst', name: '1798012345678');
++
++        expect(await sut.selectBurstAlbums(), 0);
++        expect(await selection('burst'), BackupSelection.none);
++      });
++    }
++
++    test('leaves an excluded burst album excluded', () async {
++      await ctx.newLocalAlbum(id: 'camera', name: 'Camera', backupSelection: BackupSelection.selected);
++      await ctx.newLocalAlbum(id: 'burst', name: '1798012345678', backupSelection: BackupSelection.excluded);
++
++      expect(await sut.selectBurstAlbums(), 0);
++      expect(await selection('burst'), BackupSelection.excluded);
++    });
++
++    for (final name in ['WhatsApp Images', '2026', '179801234567', '17980123456789', '1798012345678 copy']) {
++      test('ignores the album "$name"', () async {
++        await ctx.newLocalAlbum(id: 'camera', name: 'Camera', backupSelection: BackupSelection.selected);
++        await ctx.newLocalAlbum(id: 'other', name: name);
++
++        expect(await sut.selectBurstAlbums(), 0);
++        expect(await selection('other'), BackupSelection.none);
++      });
++    }
++  });
++}

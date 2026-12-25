@@ -1,0 +1,8 @@
+# Applied in this order. One patch per line, relative to patches/.
+
+# Written upstream, not in a release yet. Delete each one when it ships.
+upstream/rehash-in-place-edits.patch
+
+# Ours
+custom/app-id-and-name.patch
+custom/auto-select-burst-albums.patch

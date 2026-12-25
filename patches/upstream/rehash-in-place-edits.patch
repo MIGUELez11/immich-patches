@@ -1,0 +1,408 @@
+Re-upload photos that the camera rewrites in place
+
+OPPO, OnePlus and Xiaomi cameras save a quick version of a photo and overwrite
+it seconds later without changing its modified date. Immich then keeps the
+unprocessed version, or uploads the photo again on every run.
+
+Source:  https://github.com/alangrainger/immich-apk-rehash-fix
+         (patches/0001-rehash-fix.patch), which adapts immich-app/immich
+         pull requests #30608 and #32932 to the current release.
+Licence: AGPL-3.0
+Remove:  when an Immich release contains #30608. It was merged on 2026-12-22,
+         after v4.0.1.
+Note:    adds a column without a new schema version, so the build deletes the
+         schema snapshot of the current version (scripts/prepare.sh).
+
+diff --git a/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImpl30.kt b/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImpl30.kt
+index 4b09d97ea..95e71c4f1 100644
+--- a/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImpl30.kt
++++ b/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImpl30.kt
+@@ -77,13 +77,14 @@ class NativeSyncApiImpl30(context: Context) : NativeSyncApiImplBase(context), Na
+ 
+       hasChanges = true
+ 
++      // generation_modified >= generation_added on every row, so it alone finds new and changed rows.
++      // The unary + keeps SQLite on generation_modified_index; it also drops the column's affinity,
++      // so the media types are literals: bound as strings they would never match
+       val selection =
+-        "$MEDIA_SELECTION AND (${MediaStore.MediaColumns.GENERATION_MODIFIED} > ? OR ${MediaStore.MediaColumns.GENERATION_ADDED} > ?)"
+-      val selectionArgs = arrayOf(
+-        *MEDIA_SELECTION_ARGS,
+-        storedGen.toString(),
+-        storedGen.toString()
+-      )
++        "(+${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE} OR " +
++          "+${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO}) AND " +
++          "${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?"
++      val selectionArgs = arrayOf(storedGen.toString())
+ 
+       getAssets(getCursor(volume, selection, selectionArgs)).forEach {
+         when (it) {
+diff --git a/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImplBase.kt b/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImplBase.kt
+index 0710e114c..1d0239463 100644
+--- a/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImplBase.kt
++++ b/mobile/android/app/src/main/kotlin/app/alextran/immich/sync/MessagesImplBase.kt
+@@ -82,6 +82,7 @@ open class NativeSyncApiImplBase(context: Context) : ImmichPlugin(), ActivityAwa
+       add(MediaStore.MediaColumns.HEIGHT)
+       add(MediaStore.MediaColumns.DURATION)
+       add(MediaStore.MediaColumns.ORIENTATION)
++      add(MediaStore.MediaColumns.SIZE)
+       // IS_FAVORITE is only available on Android 11 and above
+       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+         add(MediaStore.MediaColumns.IS_FAVORITE)
+@@ -149,6 +150,7 @@ open class NativeSyncApiImplBase(context: Context) : ImmichPlugin(), ActivityAwa
+         val durationColumn = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DURATION)
+         val orientationColumn =
+           c.getColumnIndexOrThrow(MediaStore.MediaColumns.ORIENTATION)
++        val sizeColumn = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+         val favoriteColumn = c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE)
+         val specialFormatColumn = c.getColumnIndex(SPECIAL_FORMAT_COLUMN)
+         val xmpColumn = c.getColumnIndex(MediaStore.MediaColumns.XMP)
+@@ -187,6 +189,7 @@ open class NativeSyncApiImplBase(context: Context) : ImmichPlugin(), ActivityAwa
+           val duration = if (rawMediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE) 0L
+           else c.getLong(durationColumn)
+           val orientation = c.getInt(orientationColumn)
++          val size = c.getLong(sizeColumn)
+           val isFavorite = if (favoriteColumn == -1) false else c.getInt(favoriteColumn) != 0
+ 
+           val playbackStyle = detectPlaybackStyle(
+@@ -205,6 +208,7 @@ open class NativeSyncApiImplBase(context: Context) : ImmichPlugin(), ActivityAwa
+             duration,
+             0L,
+             isFavorite,
++            size = size,
+             playbackStyle = playbackStyle,
+           )
+           yield(AssetResult.ValidAsset(asset, bucketId))
+diff --git a/mobile/lib/constants/constants.dart b/mobile/lib/constants/constants.dart
+index 4f91959f8..7ae8f2899 100644
+--- a/mobile/lib/constants/constants.dart
++++ b/mobile/lib/constants/constants.dart
+@@ -9,6 +9,7 @@ const int kLogTruncateThreshold = 3000;
+ 
+ // Sync
+ const int kSyncEventBatchSize = 5000;
++final DateTime kLocalAlbumNeverSynced = .utc(1);
+ 
+ // Hash batch limits
+ final int kBatchHashFileLimit = Platform.isIOS ? 32 : 512;
+diff --git a/mobile/lib/data/db/main/database.dart b/mobile/lib/data/db/main/database.dart
+index 62afa2dd0..489ce2ee2 100644
+--- a/mobile/lib/data/db/main/database.dart
++++ b/mobile/lib/data/db/main/database.dart
+@@ -413,8 +413,29 @@ class Drift extends $Drift {
+       await customStatement('PRAGMA busy_timeout = 30000'); // 30s
+       await customStatement('PRAGMA cache_size = -32000'); // 32MB
+       await customStatement('PRAGMA temp_store = MEMORY');
++      await _ensureLocalAssetSizeColumn();
+     },
+   );
++
++  /// The size column has no schema version of its own, so no migration step adds it. A fresh install
++  /// creates it with the table. This adds it again when an upstream migration rebuilds the table from a
++  /// schema snapshot that does not contain it.
++  Future<void> _ensureLocalAssetSizeColumn() async {
++    final columns = await customSelect('PRAGMA table_info(local_asset_entity)').get();
++    if (columns.isEmpty || columns.any((column) => column.read<String>('name') == 'size')) {
++      return;
++    }
++
++    try {
++      await customStatement('ALTER TABLE local_asset_entity ADD COLUMN size INTEGER');
++      Logger('Drift').info('Added the size column to local_asset_entity');
++    } catch (error) {
++      // Another connection can add the column between the check and the statement
++      if (!error.toString().contains('duplicate column name')) {
++        rethrow;
++      }
++    }
++  }
+ }
+ 
+ // every datetime column of the v33 schema, hardcoded: the heal runs once at v33->v34,
+diff --git a/mobile/lib/data/db/main/table/local/asset.dart b/mobile/lib/data/db/main/table/local/asset.dart
+index 21d48b2f3..7ddc74ec8 100644
+--- a/mobile/lib/data/db/main/table/local/asset.dart
++++ b/mobile/lib/data/db/main/table/local/asset.dart
+@@ -22,6 +22,8 @@ class LocalAssetEntity extends Table with DriftDefaultsMixin, AssetEntityMixin {
+ 
+   IntColumn get orientation => integer().withDefault(const Constant(0))();
+ 
++  IntColumn get size => integer().nullable()();
++
+   TextColumn get iCloudId => text().nullable()();
+ 
+   DateTimeColumn get adjustmentTime => customType(clampedDateTime).nullable()();
+@@ -58,6 +60,7 @@ extension LocalAssetEntityDataDomainExtension on LocalAssetEntityData {
+     width: width,
+     remoteId: remoteId,
+     orientation: orientation,
++    size: size,
+     playbackStyle: playbackStyle,
+     adjustmentTime: adjustmentTime,
+     latitude: latitude,
+diff --git a/mobile/lib/domain/models/asset/local_asset.model.dart b/mobile/lib/domain/models/asset/local_asset.model.dart
+index 15039761a..7f4142aeb 100644
+--- a/mobile/lib/domain/models/asset/local_asset.model.dart
++++ b/mobile/lib/domain/models/asset/local_asset.model.dart
+@@ -13,6 +13,8 @@ class LocalAsset extends BaseAsset {
+   final double? latitude;
+   final double? longitude;
+ 
++  final int? size;
++
+   const LocalAsset({
+     required this.id,
+     String? remoteId,
+@@ -31,6 +33,7 @@ class LocalAsset extends BaseAsset {
+     this.adjustmentTime,
+     this.latitude,
+     this.longitude,
++    this.size,
+     required super.isEdited,
+   }) : remoteAssetId = remoteId;
+ 
+@@ -87,7 +90,8 @@ class LocalAsset extends BaseAsset {
+         playbackStyle == other.playbackStyle &&
+         adjustmentTime == other.adjustmentTime &&
+         latitude == other.latitude &&
+-        longitude == other.longitude;
++        longitude == other.longitude &&
++        size == other.size;
+   }
+ 
+   @override
+@@ -99,7 +103,8 @@ class LocalAsset extends BaseAsset {
+       playbackStyle.hashCode ^
+       adjustmentTime.hashCode ^
+       latitude.hashCode ^
+-      longitude.hashCode;
++      longitude.hashCode ^
++      size.hashCode;
+ 
+   LocalAsset copyWith({
+     String? id,
+@@ -119,6 +124,7 @@ class LocalAsset extends BaseAsset {
+     DateTime? adjustmentTime,
+     double? latitude,
+     double? longitude,
++    int? size,
+     bool? isEdited,
+   }) {
+     return LocalAsset(
+@@ -139,6 +145,7 @@ class LocalAsset extends BaseAsset {
+       adjustmentTime: adjustmentTime ?? this.adjustmentTime,
+       latitude: latitude ?? this.latitude,
+       longitude: longitude ?? this.longitude,
++      size: size ?? this.size,
+       isEdited: isEdited ?? this.isEdited,
+     );
+   }
+diff --git a/mobile/lib/domain/services/local_sync.service.dart b/mobile/lib/domain/services/local_sync.service.dart
+index 926fe4dce..f527c3bdb 100644
+--- a/mobile/lib/domain/services/local_sync.service.dart
++++ b/mobile/lib/domain/services/local_sync.service.dart
+@@ -125,6 +125,12 @@ class LocalSyncService {
+     }
+   }
+ 
++  Future<void> resetFullSync() async {
++    _log.info("Resetting local sync state, the next sync will re-read every asset");
++    await _nativeSyncApi.clearSyncCheckpoint();
++    await _localAlbumRepository.resetSync();
++  }
++
+   Future<void> fullSync() async {
+     try {
+       final Stopwatch stopwatch = Stopwatch()..start();
+@@ -141,6 +147,21 @@ class LocalSyncService {
+         onlySecond: addAlbum,
+       );
+ 
++      // updateAlbum skips albums whose asset count and newest DATE_MODIFIED are unchanged, which is
++      // the case for a file rewritten in place. MediaStore's generation still records the rewrite,
++      // so apply the delta before the checkpoint below discards it. Without a valid checkpoint
++      // (Android 10 and below, or the first sync) there is no delta to apply
++      if (CurrentPlatform.isAndroid && !await _nativeSyncApi.shouldFullSync()) {
++        final delta = await _nativeSyncApi.getMediaChanges();
++        if (delta.hasChanges) {
++          await _localAlbumRepository.processDelta(
++            updates: delta.updates.toLocalAssets(),
++            deletes: delta.deletes,
++            assetAlbums: delta.assetAlbums,
++          );
++        }
++      }
++
+       await _nativeSyncApi.checkpointSync();
+       stopwatch.stop();
+       _log.info("Full device sync took - ${stopwatch.elapsedMilliseconds}ms");
+@@ -298,7 +319,7 @@ class LocalSyncService {
+         both: (dbAsset, deviceAsset) {
+           // Custom comparison to check if the asset has been modified without
+           // comparing the checksum
+-          if (!_assetsEqual(dbAsset, deviceAsset)) {
++          if (!assetsEqual(dbAsset, deviceAsset)) {
+             assetsToUpsert.add(deviceAsset);
+             return true;
+           }
+@@ -331,13 +352,21 @@ class LocalSyncService {
+   Future<void> _resolveCloudIds(Iterable<LocalAsset> assets) =>
+       resolveCloudIds(_nativeSyncApi, _localAlbumRepository, assets.map((a) => a.id), cancellation: _cancellation);
+ 
+-  bool _assetsEqual(LocalAsset a, LocalAsset b) {
++  @visibleForTesting
++  bool assetsEqual(LocalAsset a, LocalAsset b) {
+     if (CurrentPlatform.isAndroid) {
+-      return a.updatedAt.isAtSameMomentAs(b.updatedAt) &&
++      return a.id == b.id &&
++          a.name == b.name &&
++          a.type == b.type &&
+           a.createdAt.isAtSameMomentAs(b.createdAt) &&
++          a.updatedAt.isAtSameMomentAs(b.updatedAt) &&
+           a.width == b.width &&
+           a.height == b.height &&
+-          a.durationMs == b.durationMs;
++          a.durationMs == b.durationMs &&
++          a.isFavorite == b.isFavorite &&
++          a.orientation == b.orientation &&
++          a.playbackStyle == b.playbackStyle &&
++          a.size == b.size;
+     }
+ 
+     final firstAdjustment = a.adjustmentTime?.millisecondsSinceEpoch ?? 0;
+@@ -439,6 +468,7 @@ extension PlatformToLocalAsset on PlatformAsset {
+     adjustmentTime: tryFromSecondsSinceEpoch(adjustmentTime, isUtc: true),
+     latitude: latitude,
+     longitude: longitude,
++    size: size,
+     isEdited: false,
+   );
+ }
+diff --git a/mobile/lib/infrastructure/repositories/local_album.repository.dart b/mobile/lib/infrastructure/repositories/local_album.repository.dart
+index 33dff6cb2..6befe21f8 100644
+--- a/mobile/lib/infrastructure/repositories/local_album.repository.dart
++++ b/mobile/lib/infrastructure/repositories/local_album.repository.dart
+@@ -138,6 +138,10 @@ class LocalAlbumRepository extends DatabaseAccessor<Drift> with $LocalAlbumRepos
+     });
+   }
+ 
++  Future<void> resetSync() {
++    return _db.localAlbumEntity.update().write(LocalAlbumEntityCompanion(updatedAt: .new(kLocalAlbumNeverSynced)));
++  }
++
+   Future<void> updateAll(Iterable<LocalAlbum> albums) {
+     return _db.transaction(() async {
+       await _db.localAlbumEntity.update().write(const LocalAlbumEntityCompanion(marker_: Value(true)));
+@@ -339,6 +343,19 @@ class LocalAlbumRepository extends DatabaseAccessor<Drift> with $LocalAlbumRepos
+       return Future.value();
+     }
+ 
++    await _db.batch((batch) async {
++      for (final asset in localAssets) {
++        batch.update(
++          _db.localAssetEntity,
++          LocalAssetEntityCompanion.custom(
++            checksum: const Constant(null),
++            previousChecksum: coalesce([_db.localAssetEntity.previousChecksum, _db.localAssetEntity.checksum]),
++          ),
++          where: (row) => row.id.equals(asset.id) & _fileChanged(row, asset),
++        );
++      }
++    });
++
+     return _db.batch((batch) async {
+       for (final asset in localAssets) {
+         final companion = LocalAssetEntityCompanion.insert(
+@@ -350,28 +367,46 @@ class LocalAlbumRepository extends DatabaseAccessor<Drift> with $LocalAlbumRepos
+           height: Value(asset.height),
+           durationMs: Value(asset.durationMs),
+           id: asset.id,
+-          checksum: const Value(null),
+           orientation: Value(asset.orientation),
+           isFavorite: Value(asset.isFavorite),
+           playbackStyle: Value(asset.playbackStyle),
+           groupDate: Value(timelineGroupDate(asset.createdAt.toLocal())),
++          size: Value(asset.size),
+         );
+         batch.insert<$LocalAssetEntityTable, LocalAssetEntityData>(
+           _db.localAssetEntity,
+-          companion,
+-          onConflict: DoUpdate(
+-            // SET reads the existing row, so this keeps the checksum being cleared
+-            (_) => RawValuesInsertable({
+-              ...companion.toColumns(true),
+-              'previous_checksum': coalesce([_db.localAssetEntity.previousChecksum, _db.localAssetEntity.checksum]),
+-            }),
+-            where: (old) => old.updatedAt.isNotValue(asset.updatedAt),
+-          ),
++          companion.copyWith(checksum: const Value(null)),
++          onConflict: DoUpdate((_) => companion),
+         );
+       }
+     });
+   }
+ 
++  // Size catches OEM cameras that rewrite the file in place and keep DATE_MODIFIED
++  Expression<bool> _fileChanged($LocalAssetEntityTable row, LocalAsset asset) {
++    final changed =
++        row.updatedAt.isNotValue(asset.updatedAt) |
++        row.width.isNotExp(Variable(asset.width)) |
++        row.height.isNotExp(Variable(asset.height));
++    final size = asset.size;
++    if (size == null) {
++      return changed;
++    }
++    return changed |
++        (row.size.isNotNull() & row.size.isNotValue(size)) |
++        (row.size.isNull() & _notVerifiedByServer(row, size));
++  }
++
++  // Rows synced before the size column existed have nothing to compare against. Instead of re-hashing
++  // all of them, keep the checksum only where the server holds an asset with that checksum and the
++  // same file size as the file on the device now
++  Expression<bool> _notVerifiedByServer($LocalAssetEntityTable row, int size) => notExistsQuery(
++    _db.remoteAssetEntity.selectOnly()
++      ..addColumns([_db.remoteAssetEntity.id])
++      ..join([innerJoin(_db.remoteExifEntity, _db.remoteExifEntity.assetId.equalsExp(_db.remoteAssetEntity.id))])
++      ..where(_db.remoteAssetEntity.checksum.equalsExp(row.checksum) & _db.remoteExifEntity.fileSize.equals(size)),
++  );
++
+   Future<void> _removeAssets(String albumId, Iterable<String> assetIds) async {
+     if (assetIds.isEmpty) {
+       return Future.value();
+diff --git a/mobile/lib/presentation/pages/asset_troubleshoot.page.dart b/mobile/lib/presentation/pages/asset_troubleshoot.page.dart
+index da8bcb37a..77f6624dd 100644
+--- a/mobile/lib/presentation/pages/asset_troubleshoot.page.dart
++++ b/mobile/lib/presentation/pages/asset_troubleshoot.page.dart
+@@ -129,6 +129,9 @@ class _AssetPropertiesSectionState extends ConsumerState<_AssetPropertiesSection
+     ]);
+ 
+     properties.insert(4, _PropertyItem(label: 'Orientation', value: asset.orientation.toString()));
++    if (CurrentPlatform.isAndroid) {
++      properties.insert(5, _PropertyItem(label: 'Size', value: asset.size != null ? '${asset.size} bytes' : null));
++    }
+     final albums = await ref.read(assetServiceProvider).getSourceAlbums(asset.id);
+     properties.add(_PropertyItem(label: 'Album', value: albums.map((a) => a.name).join(', ')));
+     if (CurrentPlatform.isIOS) {
+diff --git a/mobile/pigeon/native_sync_api.dart b/mobile/pigeon/native_sync_api.dart
+index 03f560fbf..c4abed987 100644
+--- a/mobile/pigeon/native_sync_api.dart
++++ b/mobile/pigeon/native_sync_api.dart
+@@ -35,6 +35,8 @@ class PlatformAsset {
+   final double? latitude;
+   final double? longitude;
+ 
++  final int? size;
++
+   final PlatformAssetPlaybackStyle playbackStyle;
+ 
+   const PlatformAsset({
+@@ -51,6 +53,7 @@ class PlatformAsset {
+     this.adjustmentTime,
+     this.latitude,
+     this.longitude,
++    this.size,
+     this.playbackStyle = PlatformAssetPlaybackStyle.unknown,
+   });
+ }

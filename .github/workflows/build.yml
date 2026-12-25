@@ -1,0 +1,128 @@
+name: Build
+
+# Adapted from https://github.com/alangrainger/immich-apk-rehash-fix (AGPL-3.0)
+
+on:
+  push:
+    branches: [main]
+    paths: ['patches/**', 'scripts/**', 'immich_version.txt', '.github/workflows/build.yml']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Immich release tag, for example v4.0.1. Empty uses immich_version.txt.'
+        required: false
+        type: string
+  # Tries the patches on a new Immich release. A failure means that a patch needs work.
+  schedule:
+    - cron: '23 5 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  MISE_ENV: ci
+
+jobs:
+  check:
+    name: Choose the Immich version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      build: ${{ steps.tag.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          pinned=$(<immich_version.txt)
+          tag=${INPUT_TAG:-$pinned}
+          build=true
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            tag=$(gh api repos/immich-app/immich/releases/latest --jq .tag_name)
+            if [[ "$tag" == "$pinned" ]]; then build=false; fi
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$tag' is not a release tag of the form v1.2.3"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Immich $tag, build: $build"
+
+  # Runs upstream build scripts, so it gets no secrets. Without a keystore, the upstream
+  # Gradle file signs the APK with a debug key that differs in every run.
+  build:
+    name: Patch, test and build
+    needs: check
+    if: ${{ needs.check.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Apply the patches
+        run: scripts/apply.sh "$TAG"
+
+      - name: Prepare for code generation
+        run: scripts/prepare.sh
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - name: Set up mise
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          github_token: ${{ github.token }}
+          persist_github_token: true
+          working_directory: src/mobile
+          cache: false
+          install_args: '--locked'
+          export_path: false
+          version: 2026.12.0
+
+      - name: Install dependencies
+        working-directory: src
+        run: mise //mobile:install:ci
+
+      - name: Generate code
+        working-directory: src
+        run: mise //mobile:codegen
+
+      - name: Test the patched parts
+        working-directory: src/mobile
+        run: >-
+          mise exec -- flutter test
+          test/medium/repositories/local_album_burst_test.dart
+          test/medium/repositories/local_album_repository_test.dart
+          test/medium/repositories/local_asset_repository_test.dart
+          test/medium/repositories/backup_repository_test.dart
+          test/domain/services/local_sync_service_test.dart
+
+      - name: Build the APK
+        working-directory: src/mobile
+        run: mise exec -- flutter build apk --release
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: immich-patched-${{ env.TAG }}-debug-signed
+          path: src/mobile/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14

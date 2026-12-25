@@ -1,0 +1,23 @@
+Install next to the official app, under its own name
+
+Remove:  never. Without it, the build and the Play Store app share one ID.
+
+diff --git a/mobile/android/app/build.gradle b/mobile/android/app/build.gradle
+index f2bb31091..546ba2edb 100644
+--- a/mobile/android/app/build.gradle
++++ b/mobile/android/app/build.gradle
+@@ -37,12 +37,12 @@ android {
+   }
+ 
+   defaultConfig {
+-    applicationId "app.alextran.immich"
++    applicationId "io.github.miguelez11.immich"
+     minSdk = 26
+     targetSdk = flutter.targetSdkVersion
+     versionCode flutter.versionCode
+     versionName flutter.versionName
+-    resValue "string", "app_name", "Immich"
++    resValue "string", "app_name", "Immich Patched"
+   }
+ 
+   signingConfigs {
