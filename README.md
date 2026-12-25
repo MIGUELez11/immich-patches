@@ -42,6 +42,12 @@ plus a line in `patches/series`.
 
 A daily job tries the patches on the latest Immich release and fails if one no longer applies.
 
+## Publish
+
+`scripts/release.sh <run id>` downloads the APK of a successful build, signs it with the local key and
+creates a GitHub release. The key is in `signing/`, on one machine and never in git or in GitHub. Back it
+up: without it, a new version can only be installed after removing the old one.
+
 ## Rules
 
 - Never change the database schema version in a patch. It would collide with upstream migrations.

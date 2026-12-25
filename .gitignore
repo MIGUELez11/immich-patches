@@ -3,3 +3,5 @@
 *.jks
 *.p12
 *.keystore
+/signing/
+/.tools/
