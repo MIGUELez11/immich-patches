@@ -115,6 +115,9 @@ jobs:
           mise exec -- flutter test
           test/medium/repositories/local_album_burst_test.dart
           test/medium/repositories/backup_album_burst_test.dart
+          test/medium/repositories/timeline_burst_test.dart
+          test/medium/repositories/timeline_repository_test.dart
+          test/infrastructure/repositories/merged_asset_drift_test.dart
           test/medium/repositories/local_album_repository_test.dart
           test/medium/repositories/local_asset_repository_test.dart
           test/medium/repositories/backup_repository_test.dart

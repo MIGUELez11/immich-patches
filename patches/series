@@ -7,3 +7,4 @@ upstream/rehash-in-place-edits.patch
 custom/app-id-and-name.patch
 custom/auto-select-burst-albums.patch
 custom/hide-burst-albums.patch
+custom/collapse-bursts-in-timeline.patch

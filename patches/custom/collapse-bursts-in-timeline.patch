@@ -1,0 +1,236 @@
+Show one photo per burst in the main timeline before it is stacked
+
+A burst fills the timeline until all of it is uploaded and the server stacks it.
+This shows only its first photo, which is the cover:
+- photos only on the phone: always
+- uploaded photos: for a day after the upload, so a stack that was split by hand
+  shows all its photos again
+Display only: every photo is still uploaded, and visible in Library > On this
+device. The conditions in mergedAsset and mergedBucket must be the same, or the
+timeline shows photos under the wrong date.
+
+Remove:  when Immich groups bursts on the phone by itself.
+Note:    changes a query, not the database schema.
+
+diff --git a/mobile/lib/data/db/main/query/merged_asset.drift b/mobile/lib/data/db/main/query/merged_asset.drift
+index 63b1cd235..0c219b5e0 100644
+--- a/mobile/lib/data/db/main/query/merged_asset.drift
++++ b/mobile/lib/data/db/main/query/merged_asset.drift
+@@ -43,6 +43,20 @@ WHERE
+ 		rae.stack_id IS NULL
+ 		OR rae.id = se.primary_asset_id
+ 	)
++	AND NOT ( -- burst photo that is not stacked yet, see collapse-bursts-in-timeline.patch
++		rae.stack_id IS NULL
++		AND rae.name GLOB 'IMG[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_BURST*'
++		AND COALESCE(rae.uploaded_at, '') > STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')
++		AND EXISTS (
++			SELECT 1 FROM remote_asset_entity sib
++			WHERE sib.owner_id = rae.owner_id
++			AND sib.visibility = 0
++			AND sib.deleted_at IS NULL
++			AND sib.group_date = rae.group_date
++			AND SUBSTR(sib.name, 1, 23) = SUBSTR(rae.name, 1, 23)
++			AND (sib.stack_id IS NOT NULL OR sib.name < rae.name)
++		)
++	)
+ 
+ UNION ALL
+ 
+@@ -87,6 +101,38 @@ AND NOT EXISTS (
+     WHERE laa.asset_id = lae.id AND la.backup_selection = 2 -- excluded
+ )
+ AND lae.group_date IS NOT NULL
++AND NOT ( -- burst photo that is only on the device, see collapse-bursts-in-timeline.patch
++	lae.name GLOB 'IMG[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_BURST*'
++	AND (
++		EXISTS (
++			SELECT 1 FROM remote_asset_entity sib
++			WHERE sib.owner_id IN :user_ids
++			AND sib.visibility = 0
++			AND sib.deleted_at IS NULL
++			AND sib.group_date = lae.group_date
++			AND SUBSTR(sib.name, 1, 23) = SUBSTR(lae.name, 1, 23)
++		)
++		OR EXISTS (
++			SELECT 1 FROM local_asset_entity sib
++			WHERE sib.group_date = lae.group_date
++			AND SUBSTR(sib.name, 1, 23) = SUBSTR(lae.name, 1, 23)
++			AND sib.name < lae.name
++			AND NOT EXISTS (
++				SELECT 1 FROM remote_asset_entity rae WHERE rae.checksum = sib.checksum AND rae.owner_id IN :user_ids
++			)
++			AND EXISTS (
++				SELECT 1 FROM local_album_asset_entity laa
++				INNER JOIN local_album_entity la on laa.album_id = la.id
++				WHERE laa.asset_id = sib.id AND la.backup_selection = 0 -- selected
++			)
++			AND NOT EXISTS (
++				SELECT 1 FROM local_album_asset_entity laa
++				INNER JOIN local_album_entity la on laa.album_id = la.id
++				WHERE laa.asset_id = sib.id AND la.backup_selection = 2 -- excluded
++			)
++		)
++	)
++)
+ ORDER BY group_date DESC, created_at DESC
+ LIMIT $limit;
+ 
+@@ -114,6 +160,20 @@ FROM
+ 			rae.stack_id IS NULL
+ 			OR rae.id = se.primary_asset_id
+ 		)
++		AND NOT ( -- burst photo that is not stacked yet, see collapse-bursts-in-timeline.patch
++			rae.stack_id IS NULL
++			AND rae.name GLOB 'IMG[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_BURST*'
++			AND COALESCE(rae.uploaded_at, '') > STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')
++			AND EXISTS (
++				SELECT 1 FROM remote_asset_entity sib
++				WHERE sib.owner_id = rae.owner_id
++				AND sib.visibility = 0
++				AND sib.deleted_at IS NULL
++				AND sib.group_date = rae.group_date
++				AND SUBSTR(sib.name, 1, 23) = SUBSTR(rae.name, 1, 23)
++				AND (sib.stack_id IS NOT NULL OR sib.name < rae.name)
++			)
++		)
+ 	UNION ALL
+ 	SELECT
+ 		CASE
+@@ -136,6 +196,38 @@ FROM
+ 		WHERE laa.asset_id = lae.id AND la.backup_selection = 2 -- excluded
+ 	)
+ 	AND lae.group_date IS NOT NULL
++	AND NOT ( -- burst photo that is only on the device, see collapse-bursts-in-timeline.patch
++		lae.name GLOB 'IMG[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_BURST*'
++		AND (
++			EXISTS (
++				SELECT 1 FROM remote_asset_entity sib
++				WHERE sib.owner_id IN :user_ids
++				AND sib.visibility = 0
++				AND sib.deleted_at IS NULL
++				AND sib.group_date = lae.group_date
++				AND SUBSTR(sib.name, 1, 23) = SUBSTR(lae.name, 1, 23)
++			)
++			OR EXISTS (
++				SELECT 1 FROM local_asset_entity sib
++				WHERE sib.group_date = lae.group_date
++				AND SUBSTR(sib.name, 1, 23) = SUBSTR(lae.name, 1, 23)
++				AND sib.name < lae.name
++				AND NOT EXISTS (
++					SELECT 1 FROM remote_asset_entity rae WHERE rae.checksum = sib.checksum AND rae.owner_id IN :user_ids
++				)
++				AND EXISTS (
++					SELECT 1 FROM local_album_asset_entity laa
++					INNER JOIN local_album_entity la on laa.album_id = la.id
++					WHERE laa.asset_id = sib.id AND la.backup_selection = 0 -- selected
++				)
++				AND NOT EXISTS (
++					SELECT 1 FROM local_album_asset_entity laa
++					INNER JOIN local_album_entity la on laa.album_id = la.id
++					WHERE laa.asset_id = sib.id AND la.backup_selection = 2 -- excluded
++				)
++			)
++		)
++	)
+ )
+ GROUP BY bucket_date
+ ORDER BY bucket_date DESC;
+diff --git a/mobile/test/medium/repositories/timeline_burst_test.dart b/mobile/test/medium/repositories/timeline_burst_test.dart
+new file mode 100644
+index 000000000..d7bdd3d9c
+--- /dev/null
++++ b/mobile/test/medium/repositories/timeline_burst_test.dart
+@@ -0,0 +1,92 @@
++import 'package:drift/drift.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:immich_mobile/data/db/main/table/remote/asset.drift.dart';
++import 'package:immich_mobile/domain/models/album/local_album.model.dart';
++import 'package:immich_mobile/domain/models/timeline.model.dart';
++
++import '../repository_context.dart';
++
++void main() {
++  late MediumRepositoryContext ctx;
++  late String userId;
++
++  final taken = DateTime(2026, 7, 24, 12);
++  const burst = 'IMG20260724120000_BURST';
++  const cover = '${burst}000_COVER.heic';
++  const second = '${burst}001.heic';
++  const third = '${burst}002.heic';
++
++  setUp(() async {
++    ctx = MediumRepositoryContext();
++    userId = (await ctx.newUser()).id;
++    await ctx.newLocalAlbum(id: 'burst', name: '1784887200000', backupSelection: BackupSelection.selected);
++  });
++
++  tearDown(() => ctx.dispose());
++
++  Future<void> addLocal(String name, {String album = 'burst'}) async {
++    await ctx.newLocalAsset(id: 'local-$name', name: name, createdAt: taken);
++    await ctx.newLocalAlbumAsset(albumId: album, assetId: 'local-$name');
++  }
++
++  Future<void> addRemote(String name, {DateTime? uploadedAt}) async {
++    await ctx.newRemoteAsset(id: 'remote-$name', ownerId: userId, createdAt: taken);
++    await (ctx.db.update(ctx.db.remoteAssetEntity)..where((row) => row.id.equals('remote-$name'))).write(
++      RemoteAssetEntityCompanion(name: Value(name), uploadedAt: Value((uploadedAt ?? DateTime.now()).toUtc())),
++    );
++  }
++
++  Future<List<String>> tiles() async {
++    final assets = await ctx.db.mergedAssetDrift.mergedAsset(userIds: [userId], limit: (_) => Limit(1000, 0)).get();
++    for (final groupBy in [GroupAssetsBy.day, GroupAssetsBy.month]) {
++      final buckets = await ctx.db.mergedAssetDrift.mergedBucket(groupBy: groupBy.index, userIds: [userId]).get();
++      // The timeline breaks when the headers count other photos than the list
++      expect(buckets.fold<int>(0, (sum, bucket) => sum + bucket.assetCount), assets.length);
++    }
++    return assets.map((asset) => (asset.remoteId ?? asset.localId)!).toList();
++  }
++
++  test('a burst that is only on the phone shows its cover', () async {
++    await addLocal(third);
++    await addLocal(cover);
++    await addLocal(second);
++    expect(await tiles(), ['local-$cover']);
++  });
++
++  test('a burst that is partly uploaded shows one photo', () async {
++    await addLocal(cover);
++    await addLocal(second);
++    await addRemote(second);
++    await addRemote(third);
++    expect(await tiles(), ['remote-$second']);
++  });
++
++  test('an uploaded burst shows its cover until it is stacked', () async {
++    await addRemote(cover);
++    await addRemote(second);
++    expect(await tiles(), ['remote-$cover']);
++  });
++
++  test('a burst that is still not stacked after a day shows every photo', () async {
++    final uploadedAt = DateTime.now().subtract(const Duration(days: 2));
++    await addRemote(cover, uploadedAt: uploadedAt);
++    await addRemote(second, uploadedAt: uploadedAt);
++    expect(await tiles(), unorderedEquals(['remote-$cover', 'remote-$second']));
++  });
++
++  test('a photo is not hidden behind a cover in an excluded album', () async {
++    await ctx.newLocalAlbum(id: 'camera', name: 'Camera', backupSelection: BackupSelection.selected);
++    await ctx.newLocalAlbum(id: 'excluded', name: '1784887200001', backupSelection: BackupSelection.excluded);
++    await addLocal(cover, album: 'excluded');
++    await addLocal(second, album: 'camera');
++    expect(await tiles(), ['local-$second']);
++  });
++
++  test('other photos and other bursts stay', () async {
++    await addLocal(cover);
++    await addLocal('IMG20260724120000.heic');
++    await addLocal('IMG20260724120001_BURST000_COVER.heic');
++    await addLocal('party_BURST001.jpg');
++    expect(await tiles(), hasLength(4));
++  });
++}
