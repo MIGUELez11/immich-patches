@@ -10,7 +10,7 @@ Remove:  when Immich can back up subfolders.
 Note:    must not change the database schema.
 
 diff --git a/mobile/lib/domain/services/local_sync.service.dart b/mobile/lib/domain/services/local_sync.service.dart
-index f527c3bdb..bd5be6aec 100644
+index f527c3bdb..d33a6f401 100644
 --- a/mobile/lib/domain/services/local_sync.service.dart
 +++ b/mobile/lib/domain/services/local_sync.service.dart
 @@ -110,6 +110,7 @@ class LocalSyncService {
@@ -29,7 +29,7 @@ index f527c3bdb..bd5be6aec 100644
        await _nativeSyncApi.checkpointSync();
        stopwatch.stop();
        _log.info("Full device sync took - ${stopwatch.elapsedMilliseconds}ms");
-@@ -176,6 +178,16 @@ class LocalSyncService {
+@@ -176,6 +178,21 @@ class LocalSyncService {
      }
    }
  
@@ -37,9 +37,14 @@ index f527c3bdb..bd5be6aec 100644
 +    if (!CurrentPlatform.isAndroid) {
 +      return;
 +    }
-+    final count = await _localAlbumRepository.selectBurstAlbums();
-+    if (count > 0) {
-+      _log.info("Selected $count burst albums for backup");
++    // A failure here must not stop the sync, or its checkpoint would never be saved
++    try {
++      final count = await _localAlbumRepository.selectBurstAlbums();
++      if (count > 0) {
++        _log.info("Selected $count burst albums for backup");
++      }
++    } catch (e, s) {
++      _log.warning("Error while selecting burst albums", e, s);
 +    }
 +  }
 +
