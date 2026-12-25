@@ -5,7 +5,7 @@ name: Build
 on:
   push:
     branches: [main]
-    paths: ['patches/**', 'scripts/**', 'immich_version.txt', '.github/workflows/build.yml']
+    paths: ['patches/**', 'scripts/apply.sh', 'scripts/prepare.sh', 'immich_version.txt', '.github/workflows/build.yml']
   workflow_dispatch:
     inputs:
       tag:
