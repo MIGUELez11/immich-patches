@@ -19,6 +19,8 @@ where it comes from and when to remove it.
 | `custom/auto-select-burst-albums` | Backs up new OPPO and OnePlus bursts while Camera is selected |
 | `custom/hide-burst-albums` | Hides those burst albums in the backup album selection, with a switch to show them |
 | `custom/collapse-bursts-in-timeline` | Shows one photo per burst in the main timeline while the burst uploads and waits to be stacked |
+| `custom/manage-people` | Hides, merges and chooses the photo of people, which Immich only offers on the web |
+| `custom/trip-suggestions` | Suggests an album for each trip, found by location and date. Creates it only when accepted |
 
 - `patches/upstream/`: changes written upstream that are not in a release yet.
 - `patches/custom/`: our own changes.

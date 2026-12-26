@@ -8,3 +8,5 @@ custom/app-id-and-name.patch
 custom/auto-select-burst-albums.patch
 custom/hide-burst-albums.patch
 custom/collapse-bursts-in-timeline.patch
+custom/manage-people.patch
+custom/trip-suggestions.patch

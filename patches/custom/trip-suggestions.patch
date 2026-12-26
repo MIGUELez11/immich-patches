@@ -1,0 +1,1194 @@
+Suggest albums for trips
+
+The albums page shows "Suggested trips". The app finds days away from home from the location and date of
+the photos in its own database, and suggests a name with the year. It creates an album only when the user
+accepts it, with a name that can be edited. Discarded trips can be restored.
+The user chooses their home cities in the app. The choices are saved on the phone, under one extra key of the
+existing key-value store. The schema does not change. Nothing is sent anywhere except the new album.
+
+Own code. Related request: Immich discussion #27092.
+Remove when Immich suggests trip albums.
+
+diff --git a/mobile/lib/domain/models/store.model.dart b/mobile/lib/domain/models/store.model.dart
+index 9d1cfc4f3..c0bfd3308 100644
+--- a/mobile/lib/domain/models/store.model.dart
++++ b/mobile/lib/domain/models/store.model.dart
+@@ -20,6 +20,9 @@ enum StoreKey<T> {
+ 
+   syncMigrationStatus<String>._(1013),
+ 
++  // immich-patches: far from the upstream ids
++  tripSettings<String>._(900001),
++
+   // Legacy keys that have been migrated to the new metadata store
+   legacyBackupRequireCharging<bool>._(7),
+   legacyBackupTriggerDelay<int>._(8),
+diff --git a/mobile/lib/domain/models/trip.model.dart b/mobile/lib/domain/models/trip.model.dart
+new file mode 100644
+index 000000000..9ff40755c
+--- /dev/null
++++ b/mobile/lib/domain/models/trip.model.dart
+@@ -0,0 +1,124 @@
++import 'dart:convert';
++
++/// What trip detection needs to know about a photo or video
++class TripAsset {
++  final String id;
++  final String? thumbHash;
++
++  /// Day in the local time of the photo, at midnight UTC
++  final DateTime day;
++  final double? latitude;
++  final double? longitude;
++  final String? city;
++  final String? state;
++  final String? country;
++
++  const TripAsset({
++    required this.id,
++    required this.day,
++    this.thumbHash,
++    this.latitude,
++    this.longitude,
++    this.city,
++    this.state,
++    this.country,
++  });
++
++  bool get hasLocation => latitude != null && longitude != null;
++}
++
++/// A city that the user calls home. Photos near it are not part of a trip
++class TripHome {
++  final String name;
++  final double latitude;
++  final double longitude;
++
++  const TripHome({required this.name, required this.latitude, required this.longitude});
++
++  TripHome.fromJson(Map<String, dynamic> json)
++    : name = json['name'] as String,
++      latitude = (json['lat'] as num).toDouble(),
++      longitude = (json['lng'] as num).toDouble();
++
++  Map<String, dynamic> toJson() => {'name': name, 'lat': latitude, 'lng': longitude};
++}
++
++/// First and last day, both included
++class TripRange {
++  final DateTime start;
++  final DateTime end;
++
++  const TripRange(this.start, this.end);
++
++  int get days => end.difference(start).inDays + 1;
++
++  /// Whether both are the same trip. New photos can make a known trip start earlier or end later
++  bool isSameTrip(TripRange other) {
++    final first = start.isAfter(other.start) ? start : other.start;
++    final last = end.isBefore(other.end) ? end : other.end;
++    final shared = last.difference(first).inDays + 1;
++    final shortest = days < other.days ? days : other.days;
++    return shared * 2 >= shortest && shared > 0;
++  }
++}
++
++class Trip {
++  final TripRange range;
++
++  /// Everything taken during the trip, oldest first, except photos taken near home
++  final List<TripAsset> assets;
++
++  /// One or two names, for example a city or two regions
++  final List<String> places;
++
++  const Trip({required this.range, required this.assets, required this.places});
++
++  /// For example "Asturias y Cantabria 2022"
++  String title({required bool spanish}) {
++    final years = range.start.year == range.end.year ? '${range.start.year}' : '${range.start.year}-${range.end.year}';
++    // Spanish uses "e" before an i sound, but not before "hie"
++    final joinWithE = places.length > 1 && RegExp('^(i|í|hi(?!e))', caseSensitive: false).hasMatch(places.last);
++    final and = spanish ? (joinWithE ? ' e ' : ' y ') : ' & ';
++    return [if (places.isNotEmpty) places.join(and), years].join(' ');
++  }
++}
++
++/// The user's choices, saved as one JSON text
++class TripSettings {
++  final List<TripHome> homes;
++
++  /// Trips that already have an album or that the user does not want
++  final List<TripRange> handled;
++
++  const TripSettings({this.homes = const [], this.handled = const []});
++
++  factory TripSettings.parse(String? text) {
++    if (text == null) {
++      return const TripSettings();
++    }
++    try {
++      final json = jsonDecode(text) as Map<String, dynamic>;
++      return TripSettings(
++        homes: [for (final home in json['homes'] as List) TripHome.fromJson(home as Map<String, dynamic>)],
++        handled: [
++          for (final range in json['handled'] as List)
++            TripRange(DateTime.parse((range as List)[0] as String), DateTime.parse(range[1] as String)),
++        ],
++      );
++    } catch (_) {
++      return const TripSettings();
++    }
++  }
++
++  String encode() => jsonEncode({
++    'homes': homes,
++    'handled': [
++      for (final range in handled) [range.start.toIso8601String(), range.end.toIso8601String()],
++    ],
++  });
++
++  TripSettings copyWith({List<TripHome>? homes, List<TripRange>? handled}) =>
++      TripSettings(homes: homes ?? this.homes, handled: handled ?? this.handled);
++
++  bool isHandled(Trip trip) => handled.any(trip.range.isSameTrip);
++}
+diff --git a/mobile/lib/domain/utils/trip_detector.dart b/mobile/lib/domain/utils/trip_detector.dart
+new file mode 100644
+index 000000000..2d455cbeb
+--- /dev/null
++++ b/mobile/lib/domain/utils/trip_detector.dart
+@@ -0,0 +1,138 @@
++import 'dart:math';
++
++import 'package:immich_mobile/domain/models/trip.model.dart';
++
++/// Photos closer than this to a home are taken at home
++const kTripHomeRadiusKm = 50.0;
++
++/// A trip continues over this many days without photos, unless there is a day at home in between
++const kTripMaxGapDays = 3;
++const kTripMinPhotos = 10;
++
++/// A trip of a single day has to go at least this far
++const kTripMinDayTripKm = 100.0;
++
++double distanceKm(double lat1, double lng1, double lat2, double lng2) {
++  const radians = pi / 180;
++  final a =
++      pow(sin((lat2 - lat1) * radians / 2), 2) +
++      cos(lat1 * radians) * cos(lat2 * radians) * pow(sin((lng2 - lng1) * radians / 2), 2);
++  return 12742 * asin(min(1, sqrt(a)));
++}
++
++/// Cities where most days have photos, to choose the homes from
++List<TripHome> findHomeCandidates(List<TripAsset> assets, {int limit = 12}) {
++  final byCity = <(String, String?), List<TripAsset>>{};
++  for (final asset in assets) {
++    if (asset.hasLocation && asset.city != null) {
++      byCity.putIfAbsent((asset.city!, asset.country), () => []).add(asset);
++    }
++  }
++  int days(List<TripAsset> assets) => assets.map((a) => a.day).toSet().length;
++  final cities = [for (final MapEntry(:key, :value) in byCity.entries) (key.$1, value, days(value))]
++    ..sort((a, b) => b.$3.compareTo(a.$3));
++
++  // The median, so that a few wrong coordinates do not move the city
++  double median(Iterable<double> values) => (values.toList()..sort())[values.length ~/ 2];
++  return [
++    for (final (name, assets, _) in cities.take(limit))
++      TripHome(
++        name: name,
++        latitude: median(assets.map((a) => a.latitude!)),
++        longitude: median(assets.map((a) => a.longitude!)),
++      ),
++  ];
++}
++
++/// Groups the days away from every home into trips, newest first. [assets] must be sorted by time
++List<Trip> detectTrips(List<TripAsset> assets, List<TripHome> homes) {
++  if (homes.isEmpty) {
++    return const [];
++  }
++
++  final distances = <TripAsset, double>{
++    for (final asset in assets)
++      if (asset.hasLocation)
++        asset: homes
++            .map((home) => distanceKm(asset.latitude!, asset.longitude!, home.latitude, home.longitude))
++            .reduce(min),
++  };
++  bool isAway(TripAsset asset) => (distances[asset] ?? 0) > kTripHomeRadiusKm;
++
++  final byDay = <DateTime, List<TripAsset>>{};
++  for (final asset in assets) {
++    byDay.putIfAbsent(asset.day, () => []).add(asset);
++  }
++
++  final ranges = <TripRange>[];
++  var homeSinceLast = false;
++  for (final day in byDay.keys.toList()..sort()) {
++    final located = byDay[day]!.where((a) => a.hasLocation).toList();
++    if (located.isEmpty) {
++      continue;
++    }
++    if (located.where(isAway).length * 2 <= located.length) {
++      homeSinceLast = true;
++      continue;
++    }
++    if (ranges.isNotEmpty && !homeSinceLast && day.difference(ranges.last.end).inDays <= kTripMaxGapDays) {
++      ranges.last = TripRange(ranges.last.start, day);
++    } else {
++      ranges.add(TripRange(day, day));
++    }
++    homeSinceLast = false;
++  }
++
++  final trips = <Trip>[];
++  for (final range in ranges.reversed) {
++    final during = [for (var i = 0; i < range.days; i++) ...?byDay[range.start.add(Duration(days: i))]];
++    final away = during.where(isAway).toList();
++    if (away.length < kTripMinPhotos) {
++      continue;
++    }
++    if (range.days == 1 && away.map((a) => distances[a]!).reduce(max) < kTripMinDayTripKm) {
++      continue;
++    }
++    trips.add(
++      Trip(
++        range: range,
++        // Photos without a location, for example from a camera, belong to the trip by their date
++        assets: during.where((a) => !a.hasLocation || isAway(a)).toList(),
++        places: _places(away),
++      ),
++    );
++  }
++  return trips;
++}
++
++/// The city when most photos are there, or two cities, or up to two regions, or the country
++List<String> _places(List<TripAsset> away) {
++  List<(String, double)> shares(String? Function(TripAsset asset) nameOf) {
++    final counts = <String, int>{};
++    for (final asset in away) {
++      final name = nameOf(asset);
++      if (name != null && name.isNotEmpty) {
++        counts.update(name, (n) => n + 1, ifAbsent: () => 1);
++      }
++    }
++    final total = counts.values.fold(0, (a, b) => a + b);
++    return [for (final MapEntry(:key, :value) in counts.entries) (key, value / total)]
++      ..sort((a, b) => b.$2.compareTo(a.$2));
++  }
++
++  for (final (names, one, two) in [(shares((a) => a.city), 0.6, 0.75), (shares((a) => a.state), 0.8, 0.8)]) {
++    if (names.isNotEmpty && names[0].$2 >= one) {
++      return [names[0].$1];
++    }
++    if (names.length > 1 && names[1].$2 >= 0.1 && names[0].$2 + names[1].$2 >= two) {
++      return [names[0].$1, names[1].$1];
++    }
++  }
++  return [for (final (name, _) in shares((a) => a.country).take(2)) name];
++}
++
++/// Whether one of [albums] is already the album of [trip]: it has most of the trip and little else
++bool hasTripAlbum(Trip trip, Iterable<Set<String>> albums) => albums.any((album) {
++  final shared = trip.assets.where((asset) => album.contains(asset.id)).length;
++  return shared * 2 >= trip.assets.length && shared * 2 >= album.length;
++});
+diff --git a/mobile/lib/infrastructure/repositories/trip.repository.dart b/mobile/lib/infrastructure/repositories/trip.repository.dart
+new file mode 100644
+index 000000000..8ac4e1566
+--- /dev/null
++++ b/mobile/lib/infrastructure/repositories/trip.repository.dart
+@@ -0,0 +1,60 @@
++import 'package:drift/drift.dart';
++import 'package:immich_mobile/data/db/main/database.dart';
++import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
++import 'package:immich_mobile/domain/models/trip.model.dart';
++
++/// Reads what trip detection needs. It only reads
++class TripRepository {
++  final Drift _db;
++
++  const TripRepository(this._db);
++
++  /// The user's photos and videos of the timeline without screenshots, oldest first
++  Future<List<TripAsset>> getAssets(String userId) async {
++    final rows = await _db
++        .customSelect(
++          '''
++SELECT a.id, a.group_date, a.thumb_hash, e.latitude, e.longitude, e.city, e.state, e.country
++FROM remote_asset_entity a
++LEFT JOIN remote_exif_entity e ON e.asset_id = a.id
++WHERE a.owner_id = ? AND a.visibility = ? AND a.deleted_at IS NULL AND a.group_date IS NOT NULL
++  AND a.name NOT LIKE 'screenshot%'
++ORDER BY a.group_date, a.created_at
++''',
++          variables: [Variable(userId), Variable(AssetVisibility.timeline.index)],
++          readsFrom: {_db.remoteAssetEntity, _db.remoteExifEntity},
++        )
++        .get();
++
++    final assets = <TripAsset>[];
++    for (final row in rows) {
++      final date = DateTime.tryParse(row.read<String>('group_date'));
++      if (date == null) {
++        continue;
++      }
++      assets.add(
++        TripAsset(
++          id: row.read('id'),
++          thumbHash: row.readNullable('thumb_hash'),
++          day: DateTime.utc(date.year, date.month, date.day),
++          latitude: row.readNullable('latitude'),
++          longitude: row.readNullable('longitude'),
++          city: row.readNullable('city'),
++          state: row.readNullable('state'),
++          country: row.readNullable('country'),
++        ),
++      );
++    }
++    return assets;
++  }
++
++  /// The assets of every album
++  Future<List<Set<String>>> getAlbumAssetIds() async {
++    final rows = await _db.remoteAlbumAssetEntity.select().get();
++    final albums = <String, Set<String>>{};
++    for (final row in rows) {
++      albums.putIfAbsent(row.albumId, () => {}).add(row.assetId);
++    }
++    return albums.values.toList();
++  }
++}
+diff --git a/mobile/lib/presentation/pages/album.page.dart b/mobile/lib/presentation/pages/album.page.dart
+index 92a30b529..40795e8f7 100644
+--- a/mobile/lib/presentation/pages/album.page.dart
++++ b/mobile/lib/presentation/pages/album.page.dart
+@@ -4,8 +4,10 @@ import 'package:auto_route/auto_route.dart';
+ import 'package:flutter/material.dart';
+ import 'package:hooks_riverpod/hooks_riverpod.dart';
+ import 'package:immich_mobile/extensions/build_context_extensions.dart';
++import 'package:immich_mobile/presentation/pages/trip_suggestions.page.dart';
+ import 'package:immich_mobile/presentation/widgets/album/album_selector.widget.dart';
+ import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
++import 'package:immich_mobile/providers/infrastructure/trip.provider.dart';
+ import 'package:immich_mobile/routing/router.dart';
+ import 'package:immich_mobile/widgets/common/immich_sliver_app_bar.dart';
+ 
+@@ -21,6 +23,7 @@ class _AlbumsPageState extends ConsumerState<AlbumsPage> {
+   final ScrollController _scrollController = ScrollController();
+ 
+   Future<void> onRefresh() async {
++    refreshTrips(ref);
+     await ref.read(remoteAlbumProvider.notifier).refresh();
+   }
+ 
+@@ -51,6 +54,7 @@ class _AlbumsPageState extends ConsumerState<AlbumsPage> {
+           ],
+           showUploadButton: false,
+         ),
++        const SliverToBoxAdapter(child: TripSuggestionsTile()),
+         AlbumSelector(
+           onAlbumSelected: (album) {
+             unawaited(context.router.push(RemoteAlbumRoute(album: album)));
+diff --git a/mobile/lib/presentation/pages/trip_suggestions.page.dart b/mobile/lib/presentation/pages/trip_suggestions.page.dart
+new file mode 100644
+index 000000000..a38c7a6df
+--- /dev/null
++++ b/mobile/lib/presentation/pages/trip_suggestions.page.dart
+@@ -0,0 +1,348 @@
++import 'dart:async';
++
++import 'package:auto_route/auto_route.dart';
++import 'package:flutter/material.dart';
++import 'package:fluttertoast/fluttertoast.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/domain/models/trip.model.dart';
++import 'package:immich_mobile/extensions/build_context_extensions.dart';
++import 'package:immich_mobile/generated/translations.g.dart';
++import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
++import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
++import 'package:immich_mobile/providers/infrastructure/trip.provider.dart';
++import 'package:immich_mobile/routing/router.dart';
++import 'package:immich_mobile/utils/debug_print.dart';
++import 'package:immich_mobile/widgets/common/immich_toast.dart';
++import 'package:intl/intl.dart';
++
++/// The texts are here and not in i18n/ so that the patch does not touch the shared translation files
++class _Texts {
++  final bool spanish;
++
++  _Texts(BuildContext context) : spanish = Localizations.localeOf(context).languageCode == 'es';
++
++  String get title => spanish ? 'Viajes sugeridos' : 'Suggested trips';
++  String get discard => spanish ? 'Descartar' : 'Discard';
++  String get discarded => spanish ? 'Viaje descartado' : 'Trip discarded';
++  String get restore => spanish ? 'Recuperar descartados' : 'Restore discarded';
++  String get home => spanish ? 'Dónde vives' : 'Where you live';
++  String get chooseHome => spanish ? 'Elegir ciudades' : 'Choose cities';
++  String get homeHelp => spanish
++      ? 'Marca las ciudades donde vives o has vivido. Las fotos de esas zonas no cuentan como viaje.'
++      : 'Select the cities where you live or have lived. Photos taken near them are not part of a trip.';
++  String get noCities => spanish ? 'Todavía no hay fotos con ubicación' : 'There are no photos with a location yet';
++  String get empty => spanish ? 'No hay viajes nuevos' : 'There are no new trips';
++}
++
++/// Entry of the albums page. Takes no space when there is nothing to suggest
++class TripSuggestionsTile extends ConsumerWidget {
++  const TripSuggestionsTile({super.key});
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final texts = _Texts(context);
++    final needsHome = ref.watch(tripSettingsProvider.select((settings) => settings.homes.isEmpty));
++    final count = ref.watch(tripSuggestionsProvider).valueOrNull?.length ?? 0;
++    if (!needsHome && count == 0) {
++      return const SizedBox.shrink();
++    }
++    return ListTile(
++      leading: Icon(Icons.luggage_outlined, color: context.primaryColor),
++      title: Text(needsHome ? texts.title : '${texts.title} ($count)'),
++      trailing: const Icon(Icons.chevron_right),
++      onTap: () =>
++          unawaited(Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => const TripSuggestionsPage()))),
++    );
++  }
++}
++
++/// Lists the trips found in the photos. An album is only created when the user asks for it
++class TripSuggestionsPage extends ConsumerStatefulWidget {
++  const TripSuggestionsPage({super.key});
++
++  @override
++  ConsumerState<TripSuggestionsPage> createState() => _TripSuggestionsPageState();
++}
++
++class _TripSuggestionsPageState extends ConsumerState<TripSuggestionsPage> {
++  bool _creating = false;
++
++  Future<void> _create(Trip trip, _Texts texts) async {
++    final name = await showDialog<String>(
++      context: context,
++      builder: (_) => _AlbumNameDialog(initialName: trip.title(spanish: texts.spanish)),
++    );
++    if (name == null || !mounted) {
++      return;
++    }
++
++    setState(() => _creating = true);
++    try {
++      final album = await ref
++          .read(remoteAlbumProvider.notifier)
++          .createAlbum(title: name, assetIds: trip.assets.map((a) => a.id).toList());
++      await ref.read(tripSettingsProvider.notifier).addHandled(trip.range);
++      if (album != null && mounted) {
++        unawaited(context.pushRoute(RemoteAlbumRoute(album: album)));
++      }
++    } catch (error) {
++      dPrint(() => 'Error creating the album of a trip: $error');
++      if (mounted) {
++        ImmichToast.show(
++          context: context,
++          msg: context.t.scaffold_body_error_occurred,
++          gravity: ToastGravity.BOTTOM,
++          toastType: ToastType.error,
++        );
++      }
++    } finally {
++      if (mounted) {
++        setState(() => _creating = false);
++      }
++    }
++  }
++
++  Future<void> _discard(Trip trip, _Texts texts) async {
++    final settings = ref.read(tripSettingsProvider.notifier);
++    final messenger = ScaffoldMessenger.of(context);
++    final undo = context.t.undo;
++    await settings.addHandled(trip.range);
++    messenger
++      ..hideCurrentSnackBar()
++      ..showSnackBar(
++        SnackBar(
++          content: Text(texts.discarded),
++          action: SnackBarAction(label: undo, onPressed: () => unawaited(settings.removeHandled(trip.range))),
++        ),
++      );
++  }
++
++  Future<void> _chooseHomes() =>
++      Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => const TripHomesPage()));
++
++  @override
++  Widget build(BuildContext context) {
++    final texts = _Texts(context);
++    final settings = ref.watch(tripSettingsProvider);
++    final trips = ref.watch(tripSuggestionsProvider);
++
++    return Scaffold(
++      appBar: AppBar(
++        title: Text(texts.title),
++        actions: [
++          IconButton(icon: const Icon(Icons.home_outlined), tooltip: texts.home, onPressed: _chooseHomes),
++          if (settings.handled.isNotEmpty)
++            PopupMenuButton<void>(
++              itemBuilder: (_) => [
++                PopupMenuItem(
++                  onTap: () => unawaited(ref.read(tripSettingsProvider.notifier).clearHandled()),
++                  child: Text(texts.restore),
++                ),
++              ],
++            ),
++        ],
++      ),
++      body: SafeArea(
++        child: settings.homes.isEmpty
++            ? _Message(
++                icon: Icons.home_outlined,
++                text: texts.homeHelp,
++                action: FilledButton(onPressed: _chooseHomes, child: Text(texts.chooseHome)),
++              )
++            : trips.when(
++                skipLoadingOnReload: true,
++                data: (trips) => trips.isEmpty
++                    ? _Message(icon: Icons.luggage_outlined, text: texts.empty)
++                    : ListView.builder(
++                        padding: const EdgeInsets.all(12),
++                        itemCount: trips.length,
++                        itemBuilder: (_, index) => _TripCard(
++                          key: ValueKey(trips[index].range.start),
++                          trip: trips[index],
++                          texts: texts,
++                          onCreate: _creating ? null : () => _create(trips[index], texts),
++                          onDiscard: _creating ? null : () => _discard(trips[index], texts),
++                        ),
++                      ),
++                error: (_, _) => _Message(icon: Icons.error_outline, text: context.t.scaffold_body_error_occurred),
++                loading: () => const Center(child: CircularProgressIndicator()),
++              ),
++      ),
++    );
++  }
++}
++
++class _TripCard extends StatelessWidget {
++  final Trip trip;
++  final _Texts texts;
++  final VoidCallback? onCreate;
++  final VoidCallback? onDiscard;
++
++  const _TripCard({super.key, required this.trip, required this.texts, this.onCreate, this.onDiscard});
++
++  @override
++  Widget build(BuildContext context) {
++    final format = DateFormat.yMMMd(texts.spanish ? 'es' : null);
++    final range = trip.range;
++    final dates = range.days == 1
++        ? format.format(range.start)
++        : '${format.format(range.start)} – ${format.format(range.end)}';
++    // Four photos spread over the trip
++    final photos = trip.assets.where((a) => a.thumbHash != null).toList();
++    final covers = photos.length <= 4 ? photos : [for (var i = 0; i < 4; i++) photos[i * photos.length ~/ 4]];
++
++    return Card(
++      clipBehavior: Clip.antiAlias,
++      margin: const EdgeInsets.only(bottom: 12),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          if (covers.isNotEmpty)
++            SizedBox(
++              height: 96,
++              child: Row(
++                crossAxisAlignment: CrossAxisAlignment.stretch,
++                children: [
++                  for (final cover in covers)
++                    Expanded(
++                      child: Thumbnail.remote(remoteId: cover.id, thumbhash: cover.thumbHash!),
++                    ),
++                ],
++              ),
++            ),
++          Padding(
++            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
++            child: Text(trip.title(spanish: texts.spanish), style: context.textTheme.titleMedium),
++          ),
++          Padding(
++            padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
++            child: Text('$dates · ${context.t.items_count(count: trip.assets.length)}'),
++          ),
++          Padding(
++            padding: const EdgeInsets.all(8),
++            child: OverflowBar(
++              alignment: MainAxisAlignment.end,
++              spacing: 8,
++              children: [
++                TextButton(onPressed: onDiscard, child: Text(texts.discard)),
++                FilledButton(onPressed: onCreate, child: Text(context.t.create_album)),
++              ],
++            ),
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++class _AlbumNameDialog extends StatefulWidget {
++  final String initialName;
++
++  const _AlbumNameDialog({required this.initialName});
++
++  @override
++  State<_AlbumNameDialog> createState() => _AlbumNameDialogState();
++}
++
++class _AlbumNameDialogState extends State<_AlbumNameDialog> {
++  late final _controller = TextEditingController(text: widget.initialName);
++
++  @override
++  void dispose() {
++    _controller.dispose();
++    super.dispose();
++  }
++
++  void _submit() {
++    final name = _controller.text.trim();
++    if (name.isNotEmpty) {
++      Navigator.of(context).pop(name);
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++    title: Text(context.t.create_album),
++    content: TextField(
++      controller: _controller,
++      autofocus: true,
++      textCapitalization: TextCapitalization.sentences,
++      decoration: InputDecoration(labelText: context.t.name),
++      onSubmitted: (_) => _submit(),
++    ),
++    actions: [
++      TextButton(onPressed: () => Navigator.of(context).pop(), child: Text(context.t.cancel)),
++      TextButton(onPressed: _submit, child: Text(context.t.create)),
++    ],
++  );
++}
++
++/// Chooses the homes from the cities with photos on the most days
++class TripHomesPage extends ConsumerWidget {
++  const TripHomesPage({super.key});
++
++  @override
++  Widget build(BuildContext context, WidgetRef ref) {
++    final texts = _Texts(context);
++    final homes = ref.watch(tripSettingsProvider.select((settings) => settings.homes));
++    final candidates = ref.watch(tripHomeCandidatesProvider);
++    bool isHome(TripHome city) => homes.any((home) => home.name == city.name);
++
++    return Scaffold(
++      appBar: AppBar(title: Text(texts.home)),
++      body: SafeArea(
++        child: candidates.when(
++          data: (candidates) {
++            // A chosen city stays in the list when others get more photos
++            final cities = [...homes.where((home) => candidates.every((c) => c.name != home.name)), ...candidates];
++            if (cities.isEmpty) {
++              return _Message(icon: Icons.location_off_outlined, text: texts.noCities);
++            }
++            return ListView(
++              children: [
++                Padding(padding: const EdgeInsets.all(16), child: Text(texts.homeHelp)),
++                for (final city in cities)
++                  CheckboxListTile(
++                    title: Text(city.name),
++                    value: isHome(city),
++                    onChanged: (selected) => unawaited(
++                      ref.read(tripSettingsProvider.notifier).setHomes([
++                        ...homes.where((home) => home.name != city.name),
++                        if (selected ?? false) city,
++                      ]),
++                    ),
++                  ),
++              ],
++            );
++          },
++          error: (_, _) => _Message(icon: Icons.error_outline, text: context.t.scaffold_body_error_occurred),
++          loading: () => const Center(child: CircularProgressIndicator()),
++        ),
++      ),
++    );
++  }
++}
++
++class _Message extends StatelessWidget {
++  final IconData icon;
++  final String text;
++  final Widget? action;
++
++  const _Message({required this.icon, required this.text, this.action});
++
++  @override
++  Widget build(BuildContext context) => Center(
++    child: Padding(
++      padding: const EdgeInsets.all(32),
++      child: Column(
++        mainAxisSize: MainAxisSize.min,
++        children: [
++          Icon(icon, size: 48, color: context.primaryColor),
++          const SizedBox(height: 16),
++          Text(text, textAlign: TextAlign.center),
++          if (action != null) Padding(padding: const EdgeInsets.only(top: 16), child: action),
++        ],
++      ),
++    ),
++  );
++}
+diff --git a/mobile/lib/providers/infrastructure/trip.provider.dart b/mobile/lib/providers/infrastructure/trip.provider.dart
+new file mode 100644
+index 000000000..3209d41d9
+--- /dev/null
++++ b/mobile/lib/providers/infrastructure/trip.provider.dart
+@@ -0,0 +1,63 @@
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/domain/models/store.model.dart';
++import 'package:immich_mobile/domain/models/trip.model.dart';
++import 'package:immich_mobile/domain/utils/trip_detector.dart';
++import 'package:immich_mobile/infrastructure/repositories/trip.repository.dart';
++import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
++import 'package:immich_mobile/providers/infrastructure/store.provider.dart';
++import 'package:immich_mobile/providers/user.provider.dart';
++
++final tripRepositoryProvider = Provider((ref) => TripRepository(ref.watch(driftProvider)));
++
++/// Homes and handled trips. Kept on this phone only
++final tripSettingsProvider = NotifierProvider<TripSettingsNotifier, TripSettings>(TripSettingsNotifier.new);
++
++class TripSettingsNotifier extends Notifier<TripSettings> {
++  @override
++  TripSettings build() => TripSettings.parse(ref.watch(storeServiceProvider).tryGet(StoreKey.tripSettings));
++
++  Future<void> _save(TripSettings settings) async {
++    await ref.read(storeServiceProvider).put(StoreKey.tripSettings, settings.encode());
++    state = settings;
++  }
++
++  Future<void> setHomes(List<TripHome> homes) => _save(state.copyWith(homes: homes));
++
++  /// Stops suggesting [range]
++  Future<void> addHandled(TripRange range) => _save(state.copyWith(handled: [...state.handled, range]));
++
++  Future<void> removeHandled(TripRange range) =>
++      _save(state.copyWith(handled: state.handled.where((r) => !identical(r, range)).toList()));
++
++  /// Suggests the discarded trips again. Trips with an album stay out because of their album
++  Future<void> clearHandled() => _save(state.copyWith(handled: const []));
++}
++
++final _tripAssetsProvider = FutureProvider.autoDispose<List<TripAsset>>((ref) async {
++  final user = ref.watch(currentUserProvider);
++  return user == null ? const [] : ref.watch(tripRepositoryProvider).getAssets(user.id);
++});
++
++final tripHomeCandidatesProvider = FutureProvider.autoDispose<List<TripHome>>(
++  (ref) async => findHomeCandidates(await ref.watch(_tripAssetsProvider.future)),
++);
++
++/// Trips without an album that the user has not discarded, newest first
++final tripSuggestionsProvider = FutureProvider.autoDispose<List<Trip>>((ref) async {
++  final settings = ref.watch(tripSettingsProvider);
++  if (settings.homes.isEmpty) {
++    return const [];
++  }
++  final assets = await ref.watch(_tripAssetsProvider.future);
++  final albums = await ref.watch(tripRepositoryProvider).getAlbumAssetIds();
++  return detectTrips(
++    assets,
++    settings.homes,
++  ).where((trip) => !settings.isHandled(trip) && !hasTripAlbum(trip, albums)).toList();
++});
++
++/// Reads the photos and albums again
++void refreshTrips(WidgetRef ref) {
++  ref.invalidate(_tripAssetsProvider);
++  ref.invalidate(tripSuggestionsProvider);
++}
+diff --git a/mobile/test/domain/utils/trip_detector_test.dart b/mobile/test/domain/utils/trip_detector_test.dart
+new file mode 100644
+index 000000000..f26206738
+--- /dev/null
++++ b/mobile/test/domain/utils/trip_detector_test.dart
+@@ -0,0 +1,141 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:immich_mobile/domain/models/trip.model.dart';
++import 'package:immich_mobile/domain/utils/trip_detector.dart';
++
++const _home = TripHome(name: 'Lisbon', latitude: 38.72, longitude: -9.14);
++const _porto = (41.15, -8.61, 'Porto', 'Porto');
++const _braga = (41.55, -8.42, 'Braga', 'Braga');
++const _sintra = (38.80, -9.38, 'Sintra', 'Lisbon');
++const _evora = (38.57, -7.91, 'Évora', 'Évora');
++
++var _next = 0;
++
++List<TripAsset> _photos(String day, int count, (double, double, String, String)? place) => [
++  for (var i = 0; i < count; i++)
++    TripAsset(
++      id: '${_next++}',
++      day: DateTime.parse('${day}T00:00:00Z'),
++      latitude: place?.$1,
++      longitude: place?.$2,
++      city: place?.$3,
++      state: place?.$4,
++      country: place == null ? null : 'Portugal',
++    ),
++];
++
++String _range(Trip trip) =>
++    '${trip.range.start.toIso8601String().substring(0, 10)}/${trip.range.end.toIso8601String().substring(0, 10)}';
++
++void main() {
++  List<Trip> detect(List<TripAsset> assets) => detectTrips(assets, [_home]);
++
++  test('groups days away, over a short gap, and names the city with the year', () {
++    final trips = detect([
++      ..._photos('2022-05-01', 5, _sintra),
++      ..._photos('2022-05-02', 8, _porto),
++      ..._photos('2022-05-05', 8, _porto),
++      ..._photos('2022-05-06', 5, _sintra),
++    ]);
++
++    expect(trips.map(_range), ['2022-05-02/2022-05-05']);
++    expect(trips.single.title(spanish: true), 'Porto 2022');
++  });
++
++  test('a day at home or a long gap separates trips, newest first', () {
++    final trips = detect([
++      ..._photos('2022-05-01', 10, _porto),
++      ..._photos('2022-05-02', 10, _sintra),
++      ..._photos('2022-05-03', 10, _porto),
++      ..._photos('2022-05-07', 10, _braga),
++    ]);
++
++    expect(trips.map(_range), ['2022-05-07/2022-05-07', '2022-05-03/2022-05-03', '2022-05-01/2022-05-01']);
++  });
++
++  test('takes photos without a location by date and leaves out photos near home', () {
++    final camera = _photos('2022-05-02', 3, null);
++    final leaving = _photos('2022-05-02', 2, _sintra);
++    final trip = detect([...leaving, ..._photos('2022-05-02', 12, _porto), ...camera]).single;
++
++    final ids = trip.assets.map((a) => a.id);
++    expect(ids, hasLength(15));
++    expect(ids, containsAll(camera.map((a) => a.id)));
++    expect(ids, isNot(contains(leaving.first.id)));
++  });
++
++  test('ignores few photos and day trips that are not far', () {
++    const setubalCoast = (38.10, -8.80, 'Sines', 'Setúbal');
++    expect(detect(_photos('2022-05-02', 9, _porto)), isEmpty);
++    expect(detect(_photos('2022-05-02', 20, setubalCoast)), isEmpty);
++    expect(
++      detect([..._photos('2022-05-02', 9, setubalCoast), ..._photos('2022-05-03', 9, setubalCoast)]),
++      hasLength(1),
++    );
++    expect(detect(_photos('2022-05-02', 20, _evora)), hasLength(1));
++  });
++
++  test('suggests nothing without a home', () {
++    expect(detectTrips(_photos('2022-05-02', 20, _porto), const []), isEmpty);
++  });
++
++  test('names two cities, or the regions when there are many cities', () {
++    expect(
++      detect([..._photos('2022-05-02', 10, _porto), ..._photos('2022-05-03', 10, _braga)]).single.title(spanish: true),
++      'Porto y Braga 2022',
++    );
++    final north = [
++      for (final (i, state) in ['Asturias', 'Asturias', 'Asturias', 'Cantabria', 'Cantabria'].indexed)
++        ..._photos('2022-05-02', 4, (43.4, -5.0, 'Village $i', state)),
++    ];
++    expect(detect(north).single.title(spanish: true), 'Asturias y Cantabria 2022');
++  });
++
++  test('title handles New Year, Spanish "e" and missing places', () {
++    Trip trip(String start, String end, List<String> places) => Trip(
++      range: TripRange(DateTime.parse('${start}T00:00:00Z'), DateTime.parse('${end}T00:00:00Z')),
++      assets: const [],
++      places: places,
++    );
++    expect(trip('2025-12-30', '2026-01-02', ['Oslo']).title(spanish: true), 'Oslo 2025-2026');
++    expect(trip('2025-06-01', '2025-06-02', ['Mallorca', 'Ibiza']).title(spanish: true), 'Mallorca e Ibiza 2025');
++    expect(trip('2025-06-01', '2025-06-02', ['Mallorca', 'Ibiza']).title(spanish: false), 'Mallorca & Ibiza 2025');
++    expect(trip('2025-06-01', '2025-06-02', []).title(spanish: true), '2025');
++  });
++
++  test('home candidates are ordered by days, not by photos', () {
++    final cities = findHomeCandidates([
++      ..._photos('2022-05-01', 500, _porto),
++      ..._photos('2022-05-02', 1, _braga),
++      ..._photos('2022-05-03', 1, _braga),
++    ]);
++    expect(cities.map((c) => c.name), ['Braga', 'Porto']);
++    expect(cities.first.latitude, 41.55);
++  });
++
++  test('settings survive saving, and a handled trip stays handled when it grows', () {
++    final trip = detect([..._photos('2022-05-02', 10, _porto), ..._photos('2022-05-04', 10, _porto)]).single;
++    final saved = TripSettings.parse(TripSettings(homes: const [_home], handled: [trip.range]).encode());
++
++    expect(saved.homes.single.name, 'Lisbon');
++    expect(saved.isHandled(trip), isTrue);
++    final grown = detect([..._photos('2022-05-01', 10, _porto), ..._photos('2022-05-04', 10, _porto)]).single;
++    expect(saved.isHandled(grown), isTrue);
++    final other = detect(_photos('2022-05-20', 10, _porto)).single;
++    expect(saved.isHandled(other), isFalse);
++    expect(TripSettings.parse('broken').homes, isEmpty);
++  });
++
++  test('an album of the trip counts, a huge album with everything does not', () {
++    final trip = detect(_photos('2022-05-02', 10, _porto)).single;
++    final ids = trip.assets.map((a) => a.id).toList();
++
++    expect(hasTripAlbum(trip, [ids.take(6).toSet()]), isTrue);
++    expect(hasTripAlbum(trip, [ids.take(2).toSet()]), isFalse);
++    expect(
++      hasTripAlbum(trip, [
++        {...ids, for (var i = 0; i < 100; i++) 'other$i'},
++      ]),
++      isFalse,
++    );
++  });
++}
+diff --git a/mobile/test/presentation/pages/trip_suggestions_test.dart b/mobile/test/presentation/pages/trip_suggestions_test.dart
+new file mode 100644
+index 000000000..86bc95963
+--- /dev/null
++++ b/mobile/test/presentation/pages/trip_suggestions_test.dart
+@@ -0,0 +1,222 @@
++import 'package:drift/drift.dart' show Value, driftRuntimeOptions;
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:immich_mobile/data/db/main/table/remote/exif.drift.dart';
++import 'package:immich_mobile/domain/models/album/album.model.dart';
++import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
++import 'package:immich_mobile/domain/models/store.model.dart';
++import 'package:immich_mobile/domain/models/trip.model.dart';
++import 'package:immich_mobile/domain/services/store.service.dart';
++import 'package:immich_mobile/infrastructure/repositories/trip.repository.dart';
++import 'package:immich_mobile/presentation/pages/trip_suggestions.page.dart';
++import 'package:immich_mobile/providers/infrastructure/album.provider.dart';
++import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
++import 'package:immich_mobile/providers/infrastructure/remote_album.provider.dart';
++import 'package:immich_mobile/providers/user.provider.dart';
++
++import '../../medium/repository_context.dart';
++import '../../unit/presentation/presentation_context.dart';
++import '../../widget_tester_extensions.dart';
++
++/// Records the created albums. Fails when [error] is set
++class _Albums extends RemoteAlbumNotifier {
++  final List<(String, List<String>)> created = [];
++  Exception? error;
++
++  @override
++  Future<RemoteAlbum?> createAlbum({
++    required String title,
++    String? description,
++    List<String> assetIds = const [],
++  }) async {
++    if (error case final error?) {
++      throw error;
++    }
++    created.add((title, assetIds));
++    // Without an album the page stays, so the test needs no router
++    return null;
++  }
++}
++
++void main() {
++  late PresentationContext context;
++  late MediumRepositoryContext ctx;
++  late _Albums albums;
++  late String userId;
++
++  setUp(() async {
++    driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
++    context = await PresentationContext.create();
++    await StoreService.I.delete(StoreKey.tripSettings);
++    ctx = MediumRepositoryContext();
++    albums = _Albums();
++    userId = (await ctx.newUser(id: context.currentUser.id)).id;
++  });
++  tearDown(() async {
++    await ctx.dispose();
++    await context.dispose();
++  });
++
++  Future<List<String>> photos(DateTime day, int count, {(double, double, String)? place}) async {
++    final ids = <String>[];
++    for (var i = 0; i < count; i++) {
++      final asset = await ctx.newRemoteAsset(
++        ownerId: userId,
++        createdAt: day.add(Duration(minutes: i)),
++      );
++      ids.add(asset.id);
++      if (place != null) {
++        await ctx.db
++            .into(ctx.db.remoteExifEntity)
++            .insert(
++              RemoteExifEntityCompanion(
++                assetId: Value(asset.id),
++                latitude: Value(place.$1),
++                longitude: Value(place.$2),
++                city: Value(place.$3),
++              ),
++            );
++      }
++    }
++    return ids;
++  }
++
++  const lisbon = (38.72, -9.14, 'Lisbon');
++  const porto = (41.15, -8.61, 'Porto');
++
++  Future<void> show(WidgetTester tester, Widget page) async {
++    tester.view.physicalSize = const Size(360, 780);
++    tester.view.devicePixelRatio = 1;
++    addTearDown(tester.view.reset);
++    await tester.pumpConsumerWidget(
++      page,
++      locale: const Locale('es'),
++      overrides: [
++        driftProvider.overrideWithValue(ctx.db),
++        currentUserProvider.overrideWith((ref) => CurrentUserProvider(context.service.user.service)),
++        remoteAlbumProvider.overrideWith(() => albums),
++      ],
++    );
++    await tester.pumpAndSettle();
++  }
++
++  Future<void> saveHome() => StoreService.I.put(
++    StoreKey.tripSettings,
++    const TripSettings(homes: [TripHome(name: 'Lisbon', latitude: 38.72, longitude: -9.14)]).encode(),
++  );
++
++  Future<void> finish(WidgetTester tester) async {
++    await tester.pump(const Duration(seconds: 10));
++    await tester.pumpWidget(const SizedBox.shrink());
++    await tester.pump(const Duration(seconds: 1));
++  }
++
++  test('reads timeline photos without screenshots, archived or deleted ones', () async {
++    final day = DateTime(2022, 5, 2, 12);
++    final [kept] = await photos(day, 1, place: porto);
++    await ctx.newRemoteAsset(ownerId: userId, createdAt: day, visibility: AssetVisibility.archive);
++    await ctx.newRemoteAsset(ownerId: userId, createdAt: day, deletedAt: day);
++    final other = await ctx.newUser();
++    await ctx.newRemoteAsset(ownerId: other.id, createdAt: day);
++    final screenshot = await ctx.newRemoteAsset(ownerId: userId, createdAt: day);
++    await ctx.db.customStatement("UPDATE remote_asset_entity SET name = 'Screenshot_1.jpg' WHERE id = ?", [
++      screenshot.id,
++    ]);
++
++    final assets = await TripRepository(ctx.db).getAssets(userId);
++
++    expect(assets.map((a) => a.id), [kept]);
++    expect(assets.single.day, DateTime.utc(2022, 5, 2));
++    expect(assets.single.city, 'Porto');
++  });
++
++  testWidgets('asks for the home first and then suggests the trip', (tester) async {
++    await photos(DateTime(2022, 5, 1, 12), 2, place: lisbon);
++    await photos(DateTime(2022, 5, 5, 12), 12, place: porto);
++    await show(tester, const TripSuggestionsPage());
++
++    await tester.tap(find.text('Elegir ciudades'));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Lisbon'));
++    await tester.pumpAndSettle();
++    await tester.tap(find.byType(BackButton));
++    await tester.pumpAndSettle();
++
++    expect(find.text('Porto 2022'), findsOneWidget);
++    expect(find.textContaining('12 elementos'), findsOneWidget);
++    expect(albums.created, isEmpty);
++    await finish(tester);
++  });
++
++  testWidgets('creates the album only after accepting, with the edited name', (tester) async {
++    await saveHome();
++    final ids = await photos(DateTime(2022, 5, 5, 12), 12, place: porto);
++    await show(tester, const TripSuggestionsPage());
++
++    await tester.tap(find.text('Crear álbum'));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Cancelar'));
++    await tester.pumpAndSettle();
++    expect(albums.created, isEmpty);
++
++    await tester.tap(find.text('Crear álbum'));
++    await tester.pumpAndSettle();
++    expect(find.widgetWithText(TextField, 'Porto 2022'), findsOneWidget);
++    await tester.enterText(find.byType(TextField), 'Oporto 2022');
++    await tester.tap(find.text('Crear'));
++    await tester.pumpAndSettle();
++
++    expect(albums.created.single.$1, 'Oporto 2022');
++    expect(albums.created.single.$2, unorderedEquals(ids));
++    expect(find.text('No hay viajes nuevos'), findsOneWidget);
++    await finish(tester);
++  });
++
++  testWidgets('keeps the suggestion when the album cannot be created', (tester) async {
++    await saveHome();
++    await photos(DateTime(2022, 5, 5, 12), 12, place: porto);
++    albums.error = Exception('offline');
++    await show(tester, const TripSuggestionsPage());
++
++    await tester.tap(find.text('Crear álbum'));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Crear'));
++    await tester.pumpAndSettle();
++
++    expect(find.text('Porto 2022'), findsOneWidget);
++    await finish(tester);
++  });
++
++  testWidgets('a discarded trip can be undone and restored', (tester) async {
++    await saveHome();
++    await photos(DateTime(2022, 5, 5, 12), 12, place: porto);
++    await show(
++      tester,
++      const Column(
++        children: [
++          TripSuggestionsTile(),
++          Expanded(child: TripSuggestionsPage()),
++        ],
++      ),
++    );
++    expect(find.text('Viajes sugeridos (1)'), findsOneWidget);
++
++    await tester.tap(find.text('Descartar'));
++    await tester.pumpAndSettle();
++    expect(find.text('Porto 2022'), findsNothing);
++    expect(find.text('Viajes sugeridos (1)'), findsNothing);
++
++    await tester.tap(find.text('Deshacer'));
++    await tester.pumpAndSettle();
++    expect(find.text('Porto 2022'), findsOneWidget);
++
++    await tester.tap(find.text('Descartar'));
++    await tester.pumpAndSettle();
++    await tester.tap(find.byType(PopupMenuButton<void>));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Recuperar descartados'));
++    await tester.pumpAndSettle();
++    expect(find.text('Porto 2022'), findsOneWidget);
++    await finish(tester);
++  });
++}

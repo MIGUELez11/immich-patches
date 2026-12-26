@@ -107,7 +107,7 @@ jobs:
 
       - name: Analyze the Dart code
         working-directory: src/mobile
-        run: mise exec -- dart analyze --fatal-warnings lib test/medium
+        run: mise exec -- dart analyze --fatal-warnings lib test/medium test/data test/domain test/presentation
 
       - name: Test the patched parts
         working-directory: src/mobile
@@ -116,6 +116,11 @@ jobs:
           test/medium/repositories/local_album_burst_test.dart
           test/medium/repositories/backup_album_burst_test.dart
           test/medium/repositories/timeline_burst_test.dart
+          test/data/store/person_store_test.dart
+          test/presentation/pages/manage_people_test.dart
+          test/domain/utils/trip_detector_test.dart
+          test/presentation/pages/trip_suggestions_test.dart
+          test/medium/repositories/people_repository_test.dart
           test/medium/repositories/timeline_repository_test.dart
           test/infrastructure/repositories/merged_asset_drift_test.dart
           test/medium/repositories/local_album_repository_test.dart

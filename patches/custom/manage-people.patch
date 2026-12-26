@@ -1,0 +1,1391 @@
+Hide, merge and choose the photo of people in the app
+
+The server and the web app can already do this. The app could only change the name and the birthday.
+- People page: a button opens a page to hide and show people, also all unnamed ones at once.
+- Person page menu: select the featured photo, merge people (up to 5 at a time) and hide the person.
+The changes go to the server first and then to the app's database. The schema does not change.
+
+Own code, with ideas from the open Immich pull requests #29316 (hide), #28579 and #30193 (merge) and
+#31432 (featured photo). None of them applies to v4.0.1.
+Remove each part when Immich releases it.
+
+diff --git a/mobile/lib/data/db/main/dao/person.dart b/mobile/lib/data/db/main/dao/person.dart
+index 413943663..3b2573138 100644
+--- a/mobile/lib/data/db/main/dao/person.dart
++++ b/mobile/lib/data/db/main/dao/person.dart
+@@ -1,6 +1,7 @@
+ import 'package:drift/drift.dart';
+ import 'package:immich_mobile/data/db/main/dao/person.drift.dart';
+ import 'package:immich_mobile/data/db/main/database.dart';
++import 'package:immich_mobile/data/db/main/table/people/asset_face.drift.dart';
+ import 'package:immich_mobile/data/db/main/table/people/person.drift.dart';
+ import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
+ import 'package:immich_mobile/domain/models/person.model.dart';
+@@ -39,8 +40,9 @@ class PeopleDatabaseRepository extends DatabaseAccessor<Drift> with $PeopleDatab
+ 
+   /// All known people with a known associated face and asset
+   ///
+-  /// If [minFaces] is provided (defaults to 3), restrict to people having at least that many unique face entries
+-  Stream<List<Person>> watchAll({int minFaces = 3}) {
++  /// If [minFaces] is provided (defaults to 3), restrict to people having at least that many unique face entries.
++  /// Hidden people are left out unless [includeHidden] is set
++  Stream<List<Person>> watchAll({int minFaces = 3, bool includeHidden = false}) {
+     final people = _db.personEntity;
+     final faces = _db.assetFaceEntity;
+     final assets = _db.remoteAssetEntity;
+@@ -51,7 +53,7 @@ class PeopleDatabaseRepository extends DatabaseAccessor<Drift> with $PeopleDatab
+             innerJoin(assets, assets.id.equalsExp(faces.assetId)),
+           ])
+           ..where(
+-            people.isHidden.equals(false) &
++            (includeHidden ? const Constant(true) : people.isHidden.equals(false)) &
+                 assets.deletedAt.isNull() &
+                 assets.visibility.equalsValue(AssetVisibility.timeline) &
+                 faces.isVisible.equals(true) &
+@@ -80,8 +82,48 @@ class PeopleDatabaseRepository extends DatabaseAccessor<Drift> with $PeopleDatab
+ 
+     return query.write(PersonEntityCompanion(birthDate: Value(birthday), updatedAt: Value(DateTime.now())));
+   }
++
++  /// Hides or shows people. Keeps updatedAt, which is part of the face thumbnail URL
++  Future<void> updateHidden(Map<String, bool> hiddenById) => _db.batch((batch) {
++    for (final MapEntry(:key, :value) in hiddenById.entries) {
++      batch.update(_db.personEntity, PersonEntityCompanion(isHidden: Value(value)), where: (row) => row.id.equals(key));
++    }
++  });
++
++  /// Sets updatedAt to the server's value, so the face thumbnail is fetched again
++  Future<int> updateUpdatedAt(String personId, DateTime updatedAt) {
++    final query = _db.update(_db.personEntity)..where((row) => row.id.equals(personId));
++
++    return query.write(PersonEntityCompanion(updatedAt: Value(updatedAt)));
++  }
++
++  /// Moves the faces of [sourceIds] to [targetId] and deletes the sources, like the server does.
++  /// The target takes a missing name or birthday from the first source that has one
++  Future<void> merge(String targetId, List<String> sourceIds) => _db.transaction(() async {
++    final people = await (_db.select(_db.personEntity)..where((row) => row.id.isIn([targetId, ...sourceIds]))).get();
++    final byId = {for (final person in people) person.id: person};
++    final target = byId[targetId];
++    if (target == null) {
++      return;
++    }
++
++    final sources = sourceIds.map((id) => byId[id]).nonNulls;
++    final name = [
++      target,
++      ...sources,
++    ].map((person) => person.name).firstWhere((name) => name.isNotEmpty, orElse: () => '');
++    final birthDate = [target, ...sources].map((person) => person.birthDate).nonNulls.firstOrNull;
++
++    await (_db.update(
++      _db.assetFaceEntity,
++    )..where((row) => row.personId.isIn(sourceIds))).write(AssetFaceEntityCompanion(personId: Value(targetId)));
++    await (_db.update(_db.personEntity)..where((row) => row.id.equals(targetId))).write(
++      PersonEntityCompanion(name: Value(name), birthDate: Value(birthDate)),
++    );
++    await (_db.delete(_db.personEntity)..where((row) => row.id.isIn(sourceIds))).go();
++  });
+ }
+ 
+ extension on PersonEntityData {
+-  Person toDto() => Person(id: id, updatedAt: updatedAt, name: name, birthDate: birthDate);
++  Person toDto() => Person(id: id, updatedAt: updatedAt, name: name, birthDate: birthDate, isHidden: isHidden);
+ }
+diff --git a/mobile/lib/data/server/person.dart b/mobile/lib/data/server/person.dart
+index 30373a3a2..d02286f20 100644
+--- a/mobile/lib/data/server/person.dart
++++ b/mobile/lib/data/server/person.dart
+@@ -21,6 +21,39 @@ class PersonApiRepository extends ApiRepository {
+     return _toPerson(response);
+   }
+ 
+-  static Person _toPerson(PersonResponseDto dto) =>
+-      .new(birthDate: dto.birthDate, id: dto.id, name: dto.name ?? '', updatedAt: dto.updatedAt.orElse(null));
++  /// Hides or shows people. Returns the ids that the server changed
++  Future<Set<String>> updateHidden(Map<String, bool> hiddenById) async {
++    final people = [
++      for (final MapEntry(:key, :value) in hiddenById.entries)
++        PeopleUpdateItem(id: key, isHidden: Optional.present(value)),
++    ];
++    return _succeeded(await checkNull(_api.updatePeople(PeopleUpdateDto(people: people))));
++  }
++
++  /// Merges [sourceIds] into [targetId]. Returns the source ids that the server merged
++  Future<Set<String>> merge(String targetId, List<String> sourceIds) async {
++    final response = await checkNull(_api.mergePeople(MergePersonDto(ids: [targetId, ...sourceIds])));
++    return _succeeded(response)..remove(targetId);
++  }
++
++  /// Uses the face of [personId] in [assetId] as the person's photo
++  Future<Person> updateFeaturedPhoto(String personId, String assetId) async {
++    final dto = PersonUpdateDto(featureFaceAssetId: Optional.present(assetId));
++    return _toPerson(await checkNull(_api.updatePerson(personId, dto)));
++  }
++
++  Future<Person> get(String id) async => _toPerson(await checkNull(_api.getPerson(id)));
++
++  static Set<String> _succeeded(List<BulkIdResponseDto> results) => {
++    for (final result in results)
++      if (result.success) result.id,
++  };
++
++  static Person _toPerson(PersonResponseDto dto) => .new(
++    birthDate: dto.birthDate,
++    id: dto.id,
++    name: dto.name ?? '',
++    updatedAt: dto.updatedAt.orElse(null),
++    isHidden: dto.isHidden,
++  );
+ }
+diff --git a/mobile/lib/data/store/person.dart b/mobile/lib/data/store/person.dart
+index 593874a56..fb9f7cfc3 100644
+--- a/mobile/lib/data/store/person.dart
++++ b/mobile/lib/data/store/person.dart
+@@ -26,7 +26,12 @@ extension type const PersonStore._(Provider<PersonMutations> _provider) implemen
+   /// Get all known people, honoring the user's minimum detected face count preference
+   ///
+   /// **NOTE:** This only hits the local DB
+-  AutoDisposeStreamProvider<List<Person>> all() => _allProvider;
++  AutoDisposeStreamProvider<List<Person>> all() => _allProvider(false);
++
++  /// Like [all], with the hidden people as well
++  ///
++  /// **NOTE:** This only hits the local DB
++  AutoDisposeStreamProvider<List<Person>> allWithHidden() => _allProvider(true);
+ }
+ 
+ final _peopleDb = driftProvider.select((db) => db.peopleDatabaseRepository);
+@@ -39,12 +44,12 @@ final _forAssetProvider = StreamProvider.autoDispose.family<List<Person>, String
+   (ref, assetId) => ref.watch(_peopleDb).watchPeopleForAsset(assetId).distinct(const ListEquality<Person>().equals),
+ );
+ 
+-final _allProvider = StreamProvider.autoDispose<List<Person>>((ref) async* {
++final _allProvider = StreamProvider.autoDispose.family<List<Person>, bool>((ref, includeHidden) async* {
+   final prefs = await ref.watch(UserMetadataStore.instance.preferences().future);
+ 
+   yield* ref
+       .watch(_peopleDb)
+-      .watchAll(minFaces: prefs?.minimumFaces ?? 3)
++      .watchAll(minFaces: prefs?.minimumFaces ?? 3, includeHidden: includeHidden)
+       .distinct(const ListEquality<Person>().equals);
+ });
+ 
+@@ -62,4 +67,48 @@ class PersonMutations extends StoreMutations {
+     await read(personApiRepositoryProvider).update(personId, birthday: birthday);
+     return read(_peopleDb).updateBirthday(personId, birthday);
+   }
++
++  /// Hide or show people. Returns how many the server changed
++  Future<int> updateHidden(Map<String, bool> hiddenById) async {
++    final changed = await read(personApiRepositoryProvider).updateHidden(hiddenById);
++    await read(_peopleDb).updateHidden({for (final id in changed) id: ?hiddenById[id]});
++    return changed.length;
++  }
++
++  /// Merge [sourceIds] into [targetId]. Returns how many the server merged
++  Future<int> merge(String targetId, List<String> sourceIds) async {
++    final merged = await read(personApiRepositoryProvider).merge(targetId, sourceIds);
++    await read(_peopleDb).merge(targetId, merged.toList());
++    return merged.length;
++  }
++
++  /// Use the face of a person in [assetId] as their photo
++  ///
++  /// The server makes the new thumbnail in the background and changes updatedAt again when it is ready. Wait for that
++  /// for a few seconds. If it takes longer, the next sync brings the change
++  Future<void> updateFeaturedPhoto(
++    String personId,
++    String assetId, {
++    Duration interval = const Duration(milliseconds: 500),
++    int attempts = 10,
++  }) async {
++    final api = read(personApiRepositoryProvider);
++    final db = read(_peopleDb);
++    final before = (await api.updateFeaturedPhoto(personId, assetId)).updatedAt;
++
++    for (var i = 0; i < attempts; i++) {
++      await Future<void>.delayed(interval);
++      final DateTime? updatedAt;
++      try {
++        updatedAt = (await api.get(personId)).updatedAt;
++      } catch (_) {
++        // The photo is already set. Only the wait for its thumbnail failed
++        return;
++      }
++      if (updatedAt != null && updatedAt != before) {
++        await db.updateUpdatedAt(personId, updatedAt);
++        return;
++      }
++    }
++  }
+ }
+diff --git a/mobile/lib/domain/models/person.model.dart b/mobile/lib/domain/models/person.model.dart
+index 94ead6a2e..fc5c9662f 100644
+--- a/mobile/lib/domain/models/person.model.dart
++++ b/mobile/lib/domain/models/person.model.dart
+@@ -5,5 +5,11 @@ part 'person.model.freezed.dart';
+ 
+ @freezed
+ abstract class Person with _$Person {
+-  const factory Person({required String id, required String name, DateTime? updatedAt, DateTime? birthDate}) = _Person;
++  const factory Person({
++    required String id,
++    required String name,
++    DateTime? updatedAt,
++    DateTime? birthDate,
++    @Default(false) bool isHidden,
++  }) = _Person;
+ }
+diff --git a/mobile/lib/presentation/pages/people_collection.page.dart b/mobile/lib/presentation/pages/people_collection.page.dart
+index e7e59c73f..71784f2ab 100644
+--- a/mobile/lib/presentation/pages/people_collection.page.dart
++++ b/mobile/lib/presentation/pages/people_collection.page.dart
+@@ -8,6 +8,7 @@ import 'package:immich_mobile/domain/models/person.model.dart';
+ import 'package:immich_mobile/extensions/build_context_extensions.dart';
+ import 'package:immich_mobile/extensions/string_extensions.dart';
+ import 'package:immich_mobile/generated/translations.g.dart';
++import 'package:immich_mobile/presentation/pages/people_visibility.page.dart';
+ import 'package:immich_mobile/presentation/widgets/images/remote_image_provider.dart';
+ import 'package:immich_mobile/routing/router.dart';
+ import 'package:immich_mobile/utils/image_url_builder.dart';
+@@ -55,6 +56,14 @@ class _PeopleCollectionPageState extends ConsumerState<PeopleCollectionPage> {
+                   )
+                 : Text(context.t.people),
+             actions: [
++              if (_search == null)
++                IconButton(
++                  icon: const Icon(Icons.visibility_outlined),
++                  tooltip: context.t.show_and_hide_people,
++                  onPressed: () => unawaited(
++                    Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => const PeopleVisibilityPage())),
++                  ),
++                ),
+               IconButton(
+                 icon: Icon(_search != null ? Icons.close : Icons.search),
+                 onPressed: () {
+diff --git a/mobile/lib/presentation/pages/people_visibility.page.dart b/mobile/lib/presentation/pages/people_visibility.page.dart
+new file mode 100644
+index 000000000..34731eedf
+--- /dev/null
++++ b/mobile/lib/presentation/pages/people_visibility.page.dart
+@@ -0,0 +1,118 @@
++import 'package:flutter/material.dart';
++import 'package:fluttertoast/fluttertoast.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/data/store.dart';
++import 'package:immich_mobile/domain/models/person.model.dart';
++import 'package:immich_mobile/extensions/build_context_extensions.dart';
++import 'package:immich_mobile/generated/translations.g.dart';
++import 'package:immich_mobile/presentation/widgets/people/person_grid.widget.dart';
++import 'package:immich_mobile/utils/debug_print.dart';
++import 'package:immich_mobile/widgets/common/immich_toast.dart';
++
++/// Hides and shows people. Nothing changes until "Done" is pressed, like on the web
++class PeopleVisibilityPage extends ConsumerStatefulWidget {
++  const PeopleVisibilityPage({super.key});
++
++  @override
++  ConsumerState<PeopleVisibilityPage> createState() => _PeopleVisibilityPageState();
++}
++
++class _PeopleVisibilityPageState extends ConsumerState<PeopleVisibilityPage> {
++  /// People whose visibility differs from the saved one
++  final Map<String, bool> _changes = {};
++  bool _saving = false;
++
++  bool _isHidden(Person person) => _changes[person.id] ?? person.isHidden;
++
++  void _setHidden(Iterable<Person> people, bool Function(Person person) hidden) {
++    if (_saving) {
++      return;
++    }
++    setState(() {
++      for (final person in people) {
++        final value = hidden(person);
++        if (value == person.isHidden) {
++          _changes.remove(person.id);
++        } else {
++          _changes[person.id] = value;
++        }
++      }
++    });
++  }
++
++  Future<void> _save() async {
++    if (_changes.isEmpty) {
++      context.pop();
++      return;
++    }
++
++    setState(() => _saving = true);
++    final total = _changes.length;
++    var changed = 0;
++    try {
++      changed = await ref.read(Store.people).updateHidden(Map.of(_changes));
++    } catch (error) {
++      dPrint(() => 'Error changing the visibility of people: $error');
++    }
++    if (!mounted) {
++      return;
++    }
++
++    if (changed < total) {
++      setState(() => _saving = false);
++      ImmichToast.show(
++        context: context,
++        msg: context.t.scaffold_body_error_occurred,
++        gravity: ToastGravity.BOTTOM,
++        toastType: ToastType.error,
++      );
++      return;
++    }
++    ImmichToast.show(
++      context: context,
++      msg: context.t.visibility_changed(count: changed),
++      gravity: ToastGravity.BOTTOM,
++      toastType: ToastType.success,
++    );
++    context.pop();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final people = ref.watch(Store.people.allWithHidden());
++    final loaded = people.valueOrNull ?? const <Person>[];
++
++    return Scaffold(
++      appBar: AppBar(
++        title: Text(context.t.show_and_hide_people),
++        actions: [
++          PopupMenuButton<bool Function(Person person)>(
++            enabled: !_saving,
++            onSelected: (hidden) => _setHidden(loaded, hidden),
++            itemBuilder: (context) => [
++              PopupMenuItem(
++                value: (person) => person.name.isEmpty || _isHidden(person),
++                child: Text(context.t.hide_unnamed_people),
++              ),
++              PopupMenuItem(value: (_) => false, child: Text(context.t.show_all_people)),
++            ],
++          ),
++          TextButton(onPressed: _saving ? null : _save, child: Text(context.t.done)),
++        ],
++      ),
++      body: SafeArea(
++        child: people.when(
++          data: (people) => PersonGrid(
++            people: people,
++            onTap: (person) => _setHidden([person], (person) => !_isHidden(person)),
++            isSelected: _isHidden,
++            selectedIcon: Icons.visibility_off,
++            fadeSelected: true,
++          ),
++          error: (error, stack) => Center(child: Text(context.t.scaffold_body_error_occurred)),
++          loading: () => const Center(child: CircularProgressIndicator()),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/mobile/lib/presentation/pages/person.page.dart b/mobile/lib/presentation/pages/person.page.dart
+index 15bbd6ad2..cdfb04d52 100644
+--- a/mobile/lib/presentation/pages/person.page.dart
++++ b/mobile/lib/presentation/pages/person.page.dart
+@@ -2,14 +2,21 @@ import 'dart:async';
+ 
+ import 'package:auto_route/auto_route.dart';
+ import 'package:flutter/material.dart';
++import 'package:fluttertoast/fluttertoast.dart';
+ import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/data/store.dart';
+ import 'package:immich_mobile/domain/models/person.model.dart';
+ import 'package:immich_mobile/extensions/build_context_extensions.dart';
++import 'package:immich_mobile/generated/translations.g.dart';
++import 'package:immich_mobile/presentation/pages/person_featured_photo.page.dart';
++import 'package:immich_mobile/presentation/pages/person_merge.page.dart';
+ import 'package:immich_mobile/presentation/widgets/people/person_option_sheet.widget.dart';
+ import 'package:immich_mobile/presentation/widgets/timeline/timeline.widget.dart';
+ import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
+ import 'package:immich_mobile/providers/user.provider.dart';
++import 'package:immich_mobile/utils/debug_print.dart';
+ import 'package:immich_mobile/utils/people.utils.dart';
++import 'package:immich_mobile/widgets/common/immich_toast.dart';
+ import 'package:immich_mobile/widgets/common/person_sliver_app_bar.dart';
+ 
+ @RoutePage()
+@@ -51,12 +58,54 @@ class _PersonPageState extends ConsumerState<PersonPage> {
+     }
+   }
+ 
++  Future<void> handleSelectFeaturedPhoto() =>
++      Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => PersonFeaturedPhotoPage(person: _person)));
++
++  Future<void> handleMerge() async {
++    final targetId = await Navigator.of(
++      context,
++    ).push<String>(MaterialPageRoute(builder: (_) => PersonMergePage(person: _person)));
++
++    // This person no longer exists when another one stays after the merge
++    if (targetId != null && targetId != _person.id && mounted) {
++      Navigator.of(context).pop();
++    }
++  }
++
++  Future<void> handleToggleHidden() async {
++    final hide = !_person.isHidden;
++    var changed = 0;
++    try {
++      changed = await ref.read(Store.people).updateHidden({_person.id: hide});
++    } catch (error) {
++      dPrint(() => 'Error changing the visibility of a person: $error');
++    }
++    if (!mounted) {
++      return;
++    }
++
++    ImmichToast.show(
++      context: context,
++      msg: changed == 0 ? context.t.scaffold_body_error_occurred : context.t.visibility_changed(count: changed),
++      gravity: ToastGravity.BOTTOM,
++      toastType: changed == 0 ? ToastType.error : ToastType.success,
++    );
++    if (changed > 0 && hide) {
++      Navigator.of(context).pop();
++    }
++  }
++
+   Future<void> showOptionSheet(BuildContext context) {
+     return showModalBottomSheet(
+       context: context,
+       backgroundColor: context.colorScheme.surface,
+-      isScrollControlled: false,
++      isScrollControlled: true,
+       builder: (context) {
++        void closeThen(Future<void> Function() action) {
++          ContextHelper(context).pop();
++          unawaited(action());
++        }
++
+         return PersonOptionSheet(
+           onEditName: () async {
+             await handleEditName(context);
+@@ -67,6 +116,10 @@ class _PersonPageState extends ConsumerState<PersonPage> {
+             ContextHelper(context).pop();
+           },
+           birthdayExists: _person.birthDate != null,
++          onSelectFeaturedPhoto: () => closeThen(handleSelectFeaturedPhoto),
++          onMerge: () => closeThen(handleMerge),
++          onToggleHidden: () => closeThen(handleToggleHidden),
++          isHidden: _person.isHidden,
+         );
+       },
+     );
+@@ -74,6 +127,14 @@ class _PersonPageState extends ConsumerState<PersonPage> {
+ 
+   @override
+   Widget build(BuildContext context) {
++    // Follows the database, so a new photo or a merge shows without leaving the page
++    ref.listen(Store.people.byId(widget.person.id), (_, next) {
++      final person = next.valueOrNull;
++      if (person != null && person != _person) {
++        setState(() => _person = person);
++      }
++    });
++
+     return ProviderScope(
+       overrides: [
+         timelineServiceProvider.overrideWith((ref) {
+diff --git a/mobile/lib/presentation/pages/person_featured_photo.page.dart b/mobile/lib/presentation/pages/person_featured_photo.page.dart
+new file mode 100644
+index 000000000..fa1f9e054
+--- /dev/null
++++ b/mobile/lib/presentation/pages/person_featured_photo.page.dart
+@@ -0,0 +1,112 @@
++import 'package:flutter/material.dart';
++import 'package:fluttertoast/fluttertoast.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/data/store.dart';
++import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
++import 'package:immich_mobile/domain/models/person.model.dart';
++import 'package:immich_mobile/domain/models/timeline.model.dart';
++import 'package:immich_mobile/generated/translations.g.dart';
++import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
++import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
++import 'package:immich_mobile/providers/user.provider.dart';
++import 'package:immich_mobile/utils/debug_print.dart';
++import 'package:immich_mobile/widgets/common/immich_toast.dart';
++
++/// The photos of a person, newest first
++final personPhotosProvider = FutureProvider.autoDispose.family<List<RemoteAsset>, String>((ref, personId) async {
++  final user = ref.watch(currentUserProvider);
++  if (user == null) {
++    return const [];
++  }
++  final query = ref.watch(driftProvider).timelineRepository.person(user.id, personId, GroupAssetsBy.day);
++  // SQLite reads a negative limit as no limit
++  final assets = await query.assetSource(0, -1);
++  return assets.whereType<RemoteAsset>().toList();
++});
++
++/// Shows the photos of [person]. A tap uses the face in that photo as the person's photo
++class PersonFeaturedPhotoPage extends ConsumerStatefulWidget {
++  final Person person;
++
++  const PersonFeaturedPhotoPage({super.key, required this.person});
++
++  @override
++  ConsumerState<PersonFeaturedPhotoPage> createState() => _PersonFeaturedPhotoPageState();
++}
++
++class _PersonFeaturedPhotoPageState extends ConsumerState<PersonFeaturedPhotoPage> {
++  String? _savingId;
++
++  Future<void> _select(RemoteAsset asset) async {
++    if (_savingId != null) {
++      return;
++    }
++    setState(() => _savingId = asset.id);
++
++    var saved = false;
++    try {
++      await ref.read(Store.people).updateFeaturedPhoto(widget.person.id, asset.id);
++      saved = true;
++    } catch (error) {
++      dPrint(() => 'Error setting the featured photo: $error');
++    }
++    if (!mounted) {
++      return;
++    }
++
++    ImmichToast.show(
++      context: context,
++      msg: saved ? context.t.feature_photo_updated : context.t.scaffold_body_error_occurred,
++      gravity: ToastGravity.BOTTOM,
++      toastType: saved ? ToastType.success : ToastType.error,
++    );
++    if (saved) {
++      Navigator.of(context).pop();
++    } else {
++      setState(() => _savingId = null);
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final photos = ref.watch(personPhotosProvider(widget.person.id));
++
++    return Scaffold(
++      appBar: AppBar(title: Text(context.t.select_featured_photo)),
++      body: SafeArea(
++        child: photos.when(
++          data: (photos) => GridView.builder(
++            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
++              maxCrossAxisExtent: 130,
++              mainAxisSpacing: 2,
++              crossAxisSpacing: 2,
++            ),
++            itemCount: photos.length,
++            itemBuilder: (context, index) {
++              final photo = photos[index];
++              return GestureDetector(
++                key: ValueKey(photo.id),
++                // The thumbnail takes no taps itself
++                behavior: HitTestBehavior.opaque,
++                onTap: () => _select(photo),
++                child: Stack(
++                  fit: StackFit.expand,
++                  children: [
++                    Thumbnail.fromAsset(asset: photo),
++                    if (_savingId == photo.id)
++                      const ColoredBox(
++                        color: Colors.black45,
++                        child: Center(child: CircularProgressIndicator()),
++                      ),
++                  ],
++                ),
++              );
++            },
++          ),
++          error: (error, stack) => Center(child: Text(context.t.scaffold_body_error_occurred)),
++          loading: () => const Center(child: CircularProgressIndicator()),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/mobile/lib/presentation/pages/person_merge.page.dart b/mobile/lib/presentation/pages/person_merge.page.dart
+new file mode 100644
+index 000000000..446d1f91b
+--- /dev/null
++++ b/mobile/lib/presentation/pages/person_merge.page.dart
+@@ -0,0 +1,175 @@
++import 'package:flutter/material.dart';
++import 'package:fluttertoast/fluttertoast.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/data/store.dart';
++import 'package:immich_mobile/domain/models/person.model.dart';
++import 'package:immich_mobile/extensions/build_context_extensions.dart';
++import 'package:immich_mobile/generated/translations.g.dart';
++import 'package:immich_mobile/presentation/widgets/people/person_grid.widget.dart';
++import 'package:immich_mobile/utils/debug_print.dart';
++import 'package:immich_mobile/widgets/common/immich_toast.dart';
++import 'package:immich_mobile/widgets/common/search_field.dart';
++
++/// The same limit as on the web
++const kMaxPeopleToMerge = 5;
++
++/// The person that stays after merging [person] with [selected]: the first one with a name, so that
++/// merging a named person into an unnamed one keeps the photo of the named one
++Person mergeTarget(Person person, List<Person> selected) =>
++    [person, ...selected].firstWhere((p) => p.name.isNotEmpty, orElse: () => person);
++
++/// Selects the people that are the same as [person] and merges them. Pops with the id of the person that stays
++class PersonMergePage extends ConsumerStatefulWidget {
++  final Person person;
++
++  const PersonMergePage({super.key, required this.person});
++
++  @override
++  ConsumerState<PersonMergePage> createState() => _PersonMergePageState();
++}
++
++class _PersonMergePageState extends ConsumerState<PersonMergePage> {
++  final List<Person> _selected = [];
++  String _search = '';
++  bool _saving = false;
++
++  void _toast(String message, ToastType type) =>
++      ImmichToast.show(context: context, msg: message, gravity: ToastGravity.BOTTOM, toastType: type);
++
++  void _toggle(Person person) {
++    if (_saving) {
++      return;
++    }
++    final index = _selected.indexWhere((p) => p.id == person.id);
++    if (index < 0 && _selected.length >= kMaxPeopleToMerge) {
++      _toast(context.t.merge_people_limit, ToastType.info);
++      return;
++    }
++    setState(() => index < 0 ? _selected.add(person) : _selected.removeAt(index));
++  }
++
++  Future<void> _merge() async {
++    final target = mergeTarget(widget.person, _selected);
++    final sources = [widget.person, ..._selected].where((p) => p.id != target.id).toList();
++
++    final confirmed = await showDialog<bool>(
++      context: context,
++      builder: (context) => AlertDialog(
++        title: Text(context.t.merge_people),
++        content: Column(
++          mainAxisSize: MainAxisSize.min,
++          children: [
++            Row(
++              mainAxisAlignment: MainAxisAlignment.center,
++              children: [
++                Flexible(
++                  child: Wrap(
++                    spacing: 4,
++                    runSpacing: 4,
++                    children: [for (final source in sources) PersonAvatar(person: source, radius: 24)],
++                  ),
++                ),
++                const Padding(padding: EdgeInsets.symmetric(horizontal: 8), child: Icon(Icons.arrow_forward)),
++                PersonAvatar(person: target, radius: 32),
++              ],
++            ),
++            if (target.name.isNotEmpty)
++              Padding(
++                padding: const EdgeInsets.only(top: 12),
++                child: Text(target.name, style: context.textTheme.titleMedium),
++              ),
++            const SizedBox(height: 16),
++            Text(context.t.merge_people_prompt),
++          ],
++        ),
++        actions: [
++          TextButton(onPressed: () => Navigator.of(context).pop(false), child: Text(context.t.cancel)),
++          TextButton(onPressed: () => Navigator.of(context).pop(true), child: Text(context.t.merge)),
++        ],
++      ),
++    );
++    if (confirmed != true || !mounted) {
++      return;
++    }
++
++    setState(() => _saving = true);
++    var merged = 0;
++    try {
++      merged = await ref.read(Store.people).merge(target.id, sources.map((p) => p.id).toList());
++    } catch (error) {
++      dPrint(() => 'Error merging people: $error');
++    }
++    if (!mounted) {
++      return;
++    }
++
++    if (merged == 0) {
++      setState(() => _saving = false);
++      _toast(context.t.cannot_merge_people, ToastType.error);
++      return;
++    }
++    if (merged < sources.length) {
++      _toast(context.t.scaffold_body_error_occurred, ToastType.error);
++    } else {
++      _toast(context.t.merged_people_count(count: merged), ToastType.success);
++    }
++    Navigator.of(context).pop(target.id);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final people = ref.watch(Store.people.all());
++    final selectedIds = _selected.map((p) => p.id).toSet();
++
++    return Scaffold(
++      appBar: AppBar(
++        title: Text(context.t.merge_people),
++        actions: [
++          TextButton(
++            onPressed: _selected.isEmpty || _saving ? null : _merge,
++            child: _saving
++                ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2))
++                : Text(context.t.merge),
++          ),
++        ],
++      ),
++      body: SafeArea(
++        child: Column(
++          children: [
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
++              child: Row(
++                children: [
++                  PersonAvatar(person: widget.person, radius: 28),
++                  const SizedBox(width: 12),
++                  Expanded(child: Text(context.t.choose_matching_people_to_merge)),
++                ],
++              ),
++            ),
++            Padding(
++              padding: const EdgeInsets.symmetric(horizontal: 16),
++              child: SearchField(
++                hintText: context.t.filter_people,
++                filled: true,
++                onChanged: (value) => setState(() => _search = value),
++                onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
++              ),
++            ),
++            Expanded(
++              child: people.when(
++                data: (people) => PersonGrid(
++                  people: people.where((p) => p.id != widget.person.id).toList().whereNameContains(_search),
++                  onTap: _toggle,
++                  isSelected: (person) => selectedIds.contains(person.id),
++                  selectedIcon: Icons.check,
++                ),
++                error: (error, stack) => Center(child: Text(context.t.scaffold_body_error_occurred)),
++                loading: () => const Center(child: CircularProgressIndicator()),
++              ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
+diff --git a/mobile/lib/presentation/widgets/people/person_grid.widget.dart b/mobile/lib/presentation/widgets/people/person_grid.widget.dart
+new file mode 100644
+index 000000000..e9d2539c4
+--- /dev/null
++++ b/mobile/lib/presentation/widgets/people/person_grid.widget.dart
+@@ -0,0 +1,122 @@
++import 'package:flutter/material.dart';
++import 'package:immich_mobile/domain/models/person.model.dart';
++import 'package:immich_mobile/extensions/build_context_extensions.dart';
++import 'package:immich_mobile/extensions/string_extensions.dart';
++import 'package:immich_mobile/presentation/widgets/images/remote_image_provider.dart';
++import 'package:immich_mobile/utils/image_url_builder.dart';
++
++/// Grid of faces where every face can be tapped, for example to select it
++class PersonGrid extends StatelessWidget {
++  final List<Person> people;
++  final void Function(Person person) onTap;
++  final bool Function(Person person) isSelected;
++
++  /// Shown over the face of the selected people
++  final IconData selectedIcon;
++
++  /// Fades the selected people, for faces that are going to be hidden
++  final bool fadeSelected;
++
++  const PersonGrid({
++    super.key,
++    required this.people,
++    required this.onTap,
++    required this.isSelected,
++    required this.selectedIcon,
++    this.fadeSelected = false,
++  });
++
++  @override
++  Widget build(BuildContext context) {
++    return GridView.builder(
++      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 140, childAspectRatio: 0.85),
++      padding: const EdgeInsets.symmetric(vertical: 16),
++      itemCount: people.length,
++      itemBuilder: (context, index) {
++        final person = people[index];
++        return _PersonTile(
++          key: ValueKey(person.id),
++          person: person,
++          onTap: () => onTap(person),
++          selectedIcon: isSelected(person) ? selectedIcon : null,
++          opacity: fadeSelected && isSelected(person) ? 0.35 : 1,
++        );
++      },
++    );
++  }
++}
++
++class _PersonTile extends StatelessWidget {
++  final Person person;
++  final VoidCallback onTap;
++  final IconData? selectedIcon;
++  final double opacity;
++
++  const _PersonTile({super.key, required this.person, required this.onTap, this.selectedIcon, required this.opacity});
++
++  @override
++  Widget build(BuildContext context) {
++    return Semantics(
++      button: true,
++      selected: selectedIcon != null,
++      child: InkWell(
++        onTap: onTap,
++        borderRadius: const BorderRadius.all(Radius.circular(16)),
++        child: Column(
++          mainAxisAlignment: MainAxisAlignment.center,
++          children: [
++            Stack(
++              children: [
++                Opacity(
++                  opacity: opacity,
++                  child: PersonAvatar(person: person),
++                ),
++                if (selectedIcon != null)
++                  Positioned(
++                    right: 0,
++                    bottom: 0,
++                    child: CircleAvatar(
++                      radius: 14,
++                      backgroundColor: context.primaryColor,
++                      child: Icon(selectedIcon, size: 18, color: context.colorScheme.onPrimary),
++                    ),
++                  ),
++              ],
++            ),
++            const SizedBox(height: 8),
++            Padding(
++              padding: const EdgeInsets.symmetric(horizontal: 8),
++              child: Text(
++                person.name,
++                maxLines: 1,
++                overflow: TextOverflow.ellipsis,
++                style: context.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w500),
++              ),
++            ),
++          ],
++        ),
++      ),
++    );
++  }
++}
++
++class PersonAvatar extends StatelessWidget {
++  final Person person;
++  final double radius;
++
++  const PersonAvatar({super.key, required this.person, this.radius = 44});
++
++  @override
++  Widget build(BuildContext context) => CircleAvatar(
++    radius: radius,
++    backgroundImage: RemoteImageProvider(url: getFaceThumbnailUrl(person.id, updatedAt: person.updatedAt)),
++  );
++}
++
++extension PersonNameFilter on List<Person> {
++  /// The people whose name contains [search], ignoring case and accents
++  List<Person> whereNameContains(String search) {
++    final text = search.trim().toLowerCase().removeDiacritics();
++    return text.isEmpty ? this : where((p) => p.name.toLowerCase().removeDiacritics().contains(text)).toList();
++  }
++}
+diff --git a/mobile/lib/presentation/widgets/people/person_option_sheet.widget.dart b/mobile/lib/presentation/widgets/people/person_option_sheet.widget.dart
+index 026a28bd7..02091379b 100644
+--- a/mobile/lib/presentation/widgets/people/person_option_sheet.widget.dart
++++ b/mobile/lib/presentation/widgets/people/person_option_sheet.widget.dart
+@@ -2,11 +2,24 @@ import 'package:flutter/material.dart';
+ import 'package:immich_mobile/generated/translations.g.dart';
+ 
+ class PersonOptionSheet extends StatelessWidget {
+-  const PersonOptionSheet({super.key, this.onEditName, this.onEditBirthday, this.birthdayExists = false});
++  const PersonOptionSheet({
++    super.key,
++    this.onEditName,
++    this.onEditBirthday,
++    this.birthdayExists = false,
++    this.onSelectFeaturedPhoto,
++    this.onMerge,
++    this.onToggleHidden,
++    this.isHidden = false,
++  });
+ 
+   final VoidCallback? onEditName;
+   final VoidCallback? onEditBirthday;
+   final bool birthdayExists;
++  final VoidCallback? onSelectFeaturedPhoto;
++  final VoidCallback? onMerge;
++  final VoidCallback? onToggleHidden;
++  final bool isHidden;
+ 
+   @override
+   Widget build(BuildContext context) {
+@@ -28,6 +41,21 @@ class PersonOptionSheet extends StatelessWidget {
+               title: Text(birthdayExists ? context.t.edit_birthday : context.t.add_birthday, style: textStyle),
+               onTap: onEditBirthday,
+             ),
++            ListTile(
++              leading: const Icon(Icons.account_circle_outlined),
++              title: Text(context.t.select_featured_photo, style: textStyle),
++              onTap: onSelectFeaturedPhoto,
++            ),
++            ListTile(
++              leading: const Icon(Icons.merge),
++              title: Text(context.t.merge_people, style: textStyle),
++              onTap: onMerge,
++            ),
++            ListTile(
++              leading: Icon(isHidden ? Icons.visibility_outlined : Icons.visibility_off_outlined),
++              title: Text(isHidden ? context.t.unhide_person : context.t.hide_person, style: textStyle),
++              onTap: onToggleHidden,
++            ),
+           ],
+         ),
+       ),
+diff --git a/mobile/test/data/store/person_store_test.dart b/mobile/test/data/store/person_store_test.dart
+index 75ac95792..59735c78d 100644
+--- a/mobile/test/data/store/person_store_test.dart
++++ b/mobile/test/data/store/person_store_test.dart
+@@ -137,4 +137,142 @@ void main() {
+     verify(() => api.update(person.id, birthday: birthday)).called(1);
+     expect((await byId(person.id))?.birthDate, birthday);
+   });
++
++  test('allWithHidden serves hidden people too, all leaves them out', () async {
++    final user = await ctx.newUser();
++    final asset = await ctx.newRemoteAsset(ownerId: user.id);
++    final shown = await ctx.newPerson(ownerId: user.id, name: 'Alice');
++    final hidden = await ctx.newPerson(ownerId: user.id, name: 'Bob', isHidden: true);
++    await ctx.newFace(assetId: asset.id, personId: shown.id);
++    await ctx.newFace(assetId: asset.id, personId: hidden.id);
++
++    final all = await container.read(Store.people.all().future);
++    final withHidden = await container.read(Store.people.allWithHidden().future);
++
++    expect(all.map((p) => p.id), [shown.id]);
++    expect({for (final p in withHidden) p.id: p.isHidden}, {shown.id: false, hidden.id: true});
++  });
++
++  group('updateHidden', () {
++    test('saves only the people that the server changed', () async {
++      final user = await ctx.newUser();
++      final a = await ctx.newPerson(ownerId: user.id);
++      final b = await ctx.newPerson(ownerId: user.id);
++      final c = await ctx.newPerson(ownerId: user.id, isHidden: true);
++      final changes = {a.id: true, b.id: true, c.id: false};
++      when(() => api.updateHidden(changes)).thenAnswer((_) async => {a.id, c.id});
++
++      expect(await container.read(Store.people).updateHidden(changes), 2);
++
++      expect((await byId(a.id))?.isHidden, isTrue);
++      expect((await byId(b.id))?.isHidden, isFalse);
++      expect((await byId(c.id))?.isHidden, isFalse);
++    });
++
++    test('leaves the DB untouched when the server rejects', () async {
++      final user = await ctx.newUser();
++      final person = await ctx.newPerson(ownerId: user.id);
++      when(() => api.updateHidden({person.id: true})).thenThrow(Exception('rejected'));
++
++      await expectLater(container.read(Store.people).updateHidden({person.id: true}), throwsException);
++
++      expect((await byId(person.id))?.isHidden, isFalse);
++    });
++  });
++
++  group('merge', () {
++    Future<List<String?>> facesOf(String assetId) async {
++      final query = ctx.db.select(ctx.db.assetFaceEntity)..where((row) => row.assetId.equals(assetId));
++      return (await query.get()).map((face) => face.personId).toList();
++    }
++
++    test('moves the faces and deletes the merged people', () async {
++      final user = await ctx.newUser();
++      final photo1 = await ctx.newRemoteAsset(ownerId: user.id);
++      final photo2 = await ctx.newRemoteAsset(ownerId: user.id);
++      final target = await ctx.newPerson(ownerId: user.id, name: 'Alice');
++      final source = await ctx.newPerson(ownerId: user.id, name: '');
++      final other = await ctx.newPerson(ownerId: user.id, name: 'Bob');
++      await ctx.newFace(assetId: photo1.id, personId: target.id);
++      await ctx.newFace(assetId: photo2.id, personId: source.id);
++      await ctx.newFace(assetId: photo2.id, personId: other.id);
++      when(() => api.merge(target.id, [source.id])).thenAnswer((_) async => {source.id});
++
++      expect(await container.read(Store.people).merge(target.id, [source.id]), 1);
++
++      expect(await facesOf(photo1.id), [target.id]);
++      expect(await facesOf(photo2.id), unorderedEquals([target.id, other.id]));
++      expect(await byId(source.id), isNull);
++      expect((await byId(target.id))?.name, 'Alice');
++      expect((await byId(other.id))?.name, 'Bob');
++    });
++
++    test('an unnamed target takes the name and birthday of the merged person', () async {
++      final user = await ctx.newUser();
++      final target = await ctx.newPerson(ownerId: user.id, name: '');
++      final source = await ctx.newPerson(ownerId: user.id, name: 'Alice');
++      final birthday = DateTime.utc(1990, 4, 2);
++      await ctx.db.peopleDatabaseRepository.updateBirthday(source.id, birthday);
++      when(() => api.merge(target.id, [source.id])).thenAnswer((_) async => {source.id});
++
++      await container.read(Store.people).merge(target.id, [source.id]);
++
++      expect((await byId(target.id))?.name, 'Alice');
++      expect((await byId(target.id))?.birthDate, birthday);
++    });
++
++    test('keeps the people that the server could not merge', () async {
++      final user = await ctx.newUser();
++      final target = await ctx.newPerson(ownerId: user.id, name: 'Alice');
++      final merged = await ctx.newPerson(ownerId: user.id, name: '');
++      final failed = await ctx.newPerson(ownerId: user.id, name: '');
++      when(() => api.merge(target.id, [merged.id, failed.id])).thenAnswer((_) async => {merged.id});
++
++      expect(await container.read(Store.people).merge(target.id, [merged.id, failed.id]), 1);
++
++      expect(await byId(merged.id), isNull);
++      expect(await byId(failed.id), isNotNull);
++    });
++  });
++
++  group('updateFeaturedPhoto', () {
++    final first = DateTime.utc(2026, 1, 1);
++    final ready = DateTime.utc(2026, 1, 2);
++    Person at(String id, DateTime updatedAt) => Person(id: id, name: '', updatedAt: updatedAt);
++    Future<void> update(String id) =>
++        container.read(Store.people).updateFeaturedPhoto(id, 'asset', interval: Duration.zero, attempts: 3);
++
++    test('waits until the server has made the new thumbnail', () async {
++      final user = await ctx.newUser();
++      final person = await ctx.newPerson(ownerId: user.id);
++      final answers = [at(person.id, first), at(person.id, ready)];
++      when(() => api.updateFeaturedPhoto(person.id, 'asset')).thenAnswer((_) async => at(person.id, first));
++      when(() => api.get(person.id)).thenAnswer((_) async => answers.removeAt(0));
++
++      await update(person.id);
++
++      verify(() => api.get(person.id)).called(2);
++      expect((await byId(person.id))?.updatedAt?.toUtc(), ready);
++    });
++
++    test('stops waiting for a slow thumbnail without failing', () async {
++      final user = await ctx.newUser();
++      final person = await ctx.newPerson(ownerId: user.id);
++      final before = (await byId(person.id))?.updatedAt;
++      when(() => api.updateFeaturedPhoto(person.id, 'asset')).thenAnswer((_) async => at(person.id, first));
++      when(() => api.get(person.id)).thenAnswer((_) async => at(person.id, first));
++
++      await update(person.id);
++
++      verify(() => api.get(person.id)).called(3);
++      expect((await byId(person.id))?.updatedAt, before);
++    });
++
++    test('fails when the server rejects the photo', () async {
++      when(() => api.updateFeaturedPhoto('person', 'asset')).thenThrow(Exception('rejected'));
++
++      await expectLater(update('person'), throwsException);
++      verifyNever(() => api.get(any()));
++    });
++  });
+ }
+diff --git a/mobile/test/presentation/pages/manage_people_test.dart b/mobile/test/presentation/pages/manage_people_test.dart
+new file mode 100644
+index 000000000..a955b037d
+--- /dev/null
++++ b/mobile/test/presentation/pages/manage_people_test.dart
+@@ -0,0 +1,261 @@
++import 'package:drift/drift.dart' hide isNull;
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:hooks_riverpod/hooks_riverpod.dart';
++import 'package:immich_mobile/data/server/person.dart';
++import 'package:immich_mobile/data/store.dart';
++import 'package:immich_mobile/domain/models/person.model.dart';
++import 'package:immich_mobile/presentation/pages/people_visibility.page.dart';
++import 'package:immich_mobile/presentation/pages/person_featured_photo.page.dart';
++import 'package:immich_mobile/presentation/pages/person_merge.page.dart';
++import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
++import 'package:immich_mobile/presentation/widgets/people/person_grid.widget.dart';
++import 'package:immich_mobile/presentation/widgets/people/person_option_sheet.widget.dart';
++import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
++import 'package:immich_mobile/providers/user.provider.dart';
++import 'package:mocktail/mocktail.dart';
++
++import '../../medium/repository_context.dart';
++import '../../unit/presentation/presentation_context.dart';
++import '../../widget_tester_extensions.dart';
++
++class _MockPersonApi extends Mock implements PersonApiRepository {}
++
++void main() {
++  late PresentationContext context;
++  late MediumRepositoryContext ctx;
++  late _MockPersonApi api;
++  late String userId;
++
++  setUp(() async {
++    driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
++    context = await PresentationContext.create();
++    ctx = MediumRepositoryContext();
++    api = _MockPersonApi();
++    userId = (await ctx.newUser(id: context.currentUser.id)).id;
++  });
++  tearDown(() async {
++    await ctx.dispose();
++    await context.dispose();
++  });
++
++  List<Override> overrides() => [
++    driftProvider.overrideWithValue(ctx.db),
++    currentUserProvider.overrideWith((ref) => CurrentUserProvider(context.service.user.service)),
++    personApiRepositoryProvider.overrideWithValue(api),
++    Store.userMetadata.preferences().overrideWith((ref) => Stream.value(null)),
++  ];
++
++  /// Three photos per person, the default number that an unnamed person needs to be listed
++  Future<Person> newPerson(String name, {bool isHidden = false}) async {
++    final person = await ctx.newPerson(ownerId: userId, name: name, isHidden: isHidden);
++    for (var i = 0; i < 3; i++) {
++      final asset = await ctx.newRemoteAsset(ownerId: userId);
++      await ctx.newFace(assetId: asset.id, personId: person.id);
++    }
++    return Person(id: person.id, name: name, updatedAt: person.updatedAt, isHidden: isHidden);
++  }
++
++  /// Opens [page] on top of another one, so that the test can see it close and read its result
++  Future<List<Object?>> open(WidgetTester tester, Widget page, {Locale? locale}) async {
++    tester.view.physicalSize = const Size(360, 780);
++    tester.view.devicePixelRatio = 1;
++    addTearDown(tester.view.reset);
++    final results = <Object?>[];
++    await tester.pumpConsumerWidget(
++      Builder(
++        builder: (context) => TextButton(
++          onPressed: () async =>
++              results.add(await Navigator.of(context).push<Object?>(MaterialPageRoute(builder: (_) => page))),
++          child: const Text('open'),
++        ),
++      ),
++      overrides: overrides(),
++      locale: locale,
++    );
++    await tester.tap(find.text('open'));
++    await tester.pump();
++    await tester.pump(const Duration(seconds: 1));
++    return results;
++  }
++
++  Future<void> settle(WidgetTester tester) async {
++    for (var i = 0; i < 5; i++) {
++      await tester.pump(const Duration(milliseconds: 300));
++    }
++  }
++
++  /// Lets the toast disappear and closes the database streams
++  Future<void> finish(WidgetTester tester) async {
++    await tester.pump(const Duration(seconds: 5));
++    await tester.pumpWidget(const SizedBox.shrink());
++    await tester.pump(const Duration(seconds: 1));
++  }
++
++  Finder face(Person person) => find.byKey(ValueKey(person.id));
++
++  group('PeopleVisibilityPage', () {
++    testWidgets('saves the tapped people when Done is pressed', (tester) async {
++      final alice = await newPerson('Alice');
++      final bob = await newPerson('Bob', isHidden: true);
++      await newPerson('Carol');
++      when(
++        () => api.updateHidden(any()),
++      ).thenAnswer((i) async => (i.positionalArguments[0] as Map).keys.cast<String>().toSet());
++
++      final results = await open(tester, const PeopleVisibilityPage());
++      expect(find.byIcon(Icons.visibility_off), findsOneWidget);
++
++      await tester.tap(face(alice));
++      await tester.tap(face(bob));
++      await tester.pump();
++      verifyNever(() => api.updateHidden(any()));
++
++      await tester.tap(find.text('Done'));
++      await settle(tester);
++
++      verify(() => api.updateHidden({alice.id: true, bob.id: false})).called(1);
++      expect(results, hasLength(1));
++      await finish(tester);
++    });
++
++    testWidgets('hides the unnamed people and keeps the hidden ones hidden', (tester) async {
++      await newPerson('Alice');
++      await newPerson('Bob', isHidden: true);
++      final unnamed = await newPerson('');
++      when(() => api.updateHidden(any())).thenAnswer((_) async => {unnamed.id});
++
++      await open(tester, const PeopleVisibilityPage());
++      await tester.tap(find.byType(PopupMenuButton<bool Function(Person person)>));
++      await settle(tester);
++      await tester.tap(find.text('Hide unnamed people'));
++      await settle(tester);
++      await tester.tap(find.text('Done'));
++      await settle(tester);
++
++      verify(() => api.updateHidden({unnamed.id: true})).called(1);
++      await finish(tester);
++    });
++
++    testWidgets('stays open with the changes when the server fails', (tester) async {
++      final alice = await newPerson('Alice');
++      when(() => api.updateHidden(any())).thenThrow(Exception('offline'));
++
++      final results = await open(tester, const PeopleVisibilityPage());
++      await tester.tap(face(alice));
++      await tester.pump();
++      await tester.tap(find.text('Done'));
++      await settle(tester);
++
++      expect(results, isEmpty);
++      expect(find.byIcon(Icons.visibility_off), findsOneWidget);
++      await finish(tester);
++    });
++  });
++
++  group('PersonMergePage', () {
++    test('the first person with a name stays', () {
++      const unnamed = Person(id: '1', name: '');
++      const other = Person(id: '2', name: '');
++      const alice = Person(id: '3', name: 'Alice');
++      const bob = Person(id: '4', name: 'Bob');
++
++      expect(mergeTarget(alice, [bob]), alice);
++      expect(mergeTarget(unnamed, [other, alice, bob]), alice);
++      expect(mergeTarget(unnamed, [other]), unnamed);
++    });
++
++    testWidgets('merges only after the confirmation', (tester) async {
++      final alice = await newPerson('Alice');
++      final unnamed = await newPerson('');
++      when(() => api.merge(any(), any())).thenAnswer((_) async => {unnamed.id});
++
++      final results = await open(tester, PersonMergePage(person: alice));
++      expect(face(alice), findsNothing);
++      await tester.tap(face(unnamed));
++      await tester.pump();
++      await tester.tap(find.text('Merge'));
++      await settle(tester);
++
++      await tester.tap(find.text('Cancel'));
++      await settle(tester);
++      verifyNever(() => api.merge(any(), any()));
++
++      await tester.tap(find.text('Merge'));
++      await settle(tester);
++      await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Merge')));
++      await settle(tester);
++
++      verify(() => api.merge(alice.id, [unnamed.id])).called(1);
++      expect(results, [alice.id]);
++      await finish(tester);
++    });
++
++    testWidgets('selects at most five people', (tester) async {
++      final alice = await newPerson('Alice');
++      final others = [for (var i = 0; i < 6; i++) await newPerson('Person $i')];
++
++      await open(tester, PersonMergePage(person: alice));
++      for (final other in others) {
++        await tester.ensureVisible(face(other));
++        await tester.tap(face(other));
++        await tester.pump();
++      }
++
++      expect(find.byIcon(Icons.check), findsNWidgets(5));
++      await finish(tester);
++    });
++  });
++
++  testWidgets('PersonFeaturedPhotoPage sends the tapped photo and closes', (tester) async {
++    final alice = await newPerson('Alice');
++    await newPerson('Bob');
++    final later = DateTime.now().add(const Duration(minutes: 1));
++    when(() => api.updateFeaturedPhoto(any(), any())).thenAnswer((_) async => alice);
++    when(() => api.get(alice.id)).thenAnswer((_) async => alice.copyWith(updatedAt: later));
++
++    final results = await open(tester, PersonFeaturedPhotoPage(person: alice));
++    expect(find.byType(Thumbnail), findsNWidgets(3));
++    final tile = find.ancestor(of: find.byType(Thumbnail).first, matching: find.byType(GestureDetector)).first;
++    final photoId = (tester.widget<GestureDetector>(tile).key! as ValueKey<String>).value;
++    await tester.tap(tile);
++    await settle(tester);
++
++    verify(() => api.updateFeaturedPhoto(alice.id, photoId)).called(1);
++    expect(results, hasLength(1));
++    await finish(tester);
++  });
++
++  testWidgets('the pages fit a narrow phone in Spanish', (tester) async {
++    final person = await newPerson('Un nombre bastante largo para una persona');
++    await newPerson('Otro nombre bastante largo para una persona');
++
++    for (final (page, title) in [
++      (const PeopleVisibilityPage(), 'Mostrar y ocultar personas'),
++      (PersonMergePage(person: person), 'Fusionar personas'),
++      (PersonFeaturedPhotoPage(person: person), 'Seleccionar foto principal'),
++    ]) {
++      await open(tester, page, locale: const Locale('es'));
++      expect(find.text(title), findsOneWidget);
++      expect(tester.takeException(), isNull);
++      await tester.pumpWidget(const SizedBox.shrink());
++    }
++    await finish(tester);
++  });
++
++  testWidgets('PersonOptionSheet offers to show a hidden person', (tester) async {
++    var toggled = 0;
++    await tester.pumpTestWidget(context, PersonOptionSheet(isHidden: true, onToggleHidden: () => toggled++));
++
++    expect(find.text('Hide person'), findsNothing);
++    await tester.tap(find.text('Unhide person'));
++    expect(toggled, 1);
++  });
++
++  test('whereNameContains ignores case and accents', () {
++    const people = [Person(id: '1', name: 'José'), Person(id: '2', name: 'Ana')];
++
++    expect(people.whereNameContains(' JOSE ').map((p) => p.id), ['1']);
++    expect(people.whereNameContains(''), people);
++  });
++}
